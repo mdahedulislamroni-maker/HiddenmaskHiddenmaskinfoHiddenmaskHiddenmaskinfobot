@@ -16,8 +16,8 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 T = TypeVar("T")
 
-IPAPI_KEY = os.getenv("IPAPI_KEY", "")          # Optional: https://ipapi.is
-ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_KEY", "")  # Optional: https://www.abuseipdb.com
+IPAPI_KEY = os.getenv("IPAPI_KEY", "")
+ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_KEY", "")
 
 IPV4_REGEX = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
 IPV6_REGEX = re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b|\b(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}\b")
@@ -34,10 +34,6 @@ COUNTRY_META: dict[str, tuple[str, str, str, str]] = {
     "CA": ("Canada", "America/Toronto", "CAD", "+1"),
     "AU": ("Australia", "Australia/Sydney", "AUD", "+61"),
 }
-
-TOR_EXIT_CACHE: set[str] = set()
-SPAMHAUS_DROP_CACHE: list[ipaddress.IPv4Network] = []
-FEODO_C2_CACHE: dict[str, str] = {}
 
 LAST_IP_BY_CHAT: dict[int, str] = {}
 PENDING_MODE_BY_CHAT: dict[int, str] = {}
@@ -72,7 +68,7 @@ def is_authorized(update: Update) -> bool:
     return bool(chat and chat.id == ALLOWED_ID_INT)
 
 
-async def guard_call(coro: Awaitable[T], default: T, timeout: float = 4.0) -> T:
+async def guard_call(coro: Awaitable[T], default: T, timeout: float = 2.8) -> T:
     try:
         return await asyncio.wait_for(coro, timeout=timeout)
     except Exception:
@@ -117,20 +113,6 @@ def classify_ip(ip_str: str) -> tuple[bool, str, str]:
     return False, ver, "Public Routable"
 
 
-def range_to_cidr(start_ip: str, end_ip: str) -> str | None:
-    try:
-        s = ipaddress.ip_address(start_ip.strip())
-        e = ipaddress.ip_address(end_ip.strip())
-        if s.version != e.version:
-            return None
-        nets = list(ipaddress.summarize_address_range(s, e))
-        if nets:
-            return str(nets[0])
-    except Exception:
-        pass
-    return None
-
-
 def subnet_details(prefix_str: str, ip_str: str) -> tuple[str, str]:
     try:
         net = ipaddress.ip_network(prefix_str, strict=False)
@@ -155,7 +137,7 @@ async def reverse_dns(ip: str) -> str:
         except Exception:
             return f"ptr-{ip.replace('.', '-')}.unassigned"
 
-    return await guard_call(loop.run_in_executor(None, _lookup), f"ptr-{ip.replace('.', '-')}.unassigned", timeout=2.5)
+    return await guard_call(loop.run_in_executor(None, _lookup), f"ptr-{ip.replace('.', '-')}.unassigned", timeout=1.5)
 
 
 async def quick_port_probe(ip: str) -> list[int]:
@@ -166,13 +148,13 @@ async def quick_port_probe(ip: str) -> list[int]:
     except ValueError:
         return []
 
-    common_ports = [80, 443, 53, 22, 8080, 8443]
+    common_ports = [80, 443, 53, 22, 8080]
     loop = asyncio.get_running_loop()
 
     async def probe(port: int) -> int | None:
         def _conn() -> int | None:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.45)
+            s.settimeout(0.35)
             try:
                 if s.connect_ex((ip, port)) == 0:
                     return port
@@ -182,7 +164,7 @@ async def quick_port_probe(ip: str) -> list[int]:
                 s.close()
             return None
 
-        return await guard_call(loop.run_in_executor(None, _conn), None, timeout=1.0)
+        return await guard_call(loop.run_in_executor(None, _conn), None, timeout=0.7)
 
     results = await asyncio.gather(*(probe(p) for p in common_ports))
     return [p for p in results if p is not None]
@@ -224,27 +206,7 @@ async def safe_reply_text(msg: Any, text: str) -> Any:
         )
 
 
-async def safe_edit_text(msg: Any, text: str) -> None:
-    if not msg:
-        return
-    trimmed = str(text)[:4090]
-    try:
-        await msg.edit_text(
-            trimmed,
-            parse_mode="Markdown",
-            disable_web_page_preview=True,
-        )
-    except BadRequest:
-        try:
-            await msg.edit_text(
-                strip_md(trimmed),
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            pass
-
-
-# ---------------- SHARED GEO & NETWORK APIS ----------------
+# ---------------- FAST SHARED GEO & NETWORK APIS ----------------
 
 async def fetch_ipwho(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
@@ -294,49 +256,6 @@ async def fetch_ipinfo_lite(client: httpx.AsyncClient, ip: str) -> dict[str, Any
     return {}
 
 
-async def fetch_bgpview(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
-    try:
-        r = await client.get(f"https://api.bgpview.io/ip/{ip}")
-        if r.status_code == 200:
-            return r.json().get("data") or {}
-    except Exception:
-        pass
-    return {}
-
-
-async def fetch_asn_details(client: httpx.AsyncClient, asn: int | str) -> dict[str, Any]:
-    asn_digits = str(asn).replace("AS", "").strip()
-    if not asn_digits.isdigit():
-        return {}
-    try:
-        r = await client.get(f"https://api.bgpview.io/asn/{asn_digits}")
-        if r.status_code == 200:
-            return r.json().get("data") or {}
-    except Exception:
-        pass
-    return {}
-
-
-async def fetch_asn_upstreams(client: httpx.AsyncClient, asn: int | str) -> list[str]:
-    asn_digits = str(asn).replace("AS", "").strip()
-    if not asn_digits.isdigit():
-        return []
-    try:
-        r = await client.get(f"https://api.bgpview.io/asn/{asn_digits}/upstreams")
-        if r.status_code == 200:
-            ups = (r.json().get("data") or {}).get("ipv4_upstreams") or []
-            result = []
-            for u in ups[:4]:
-                u_asn = u.get("asn")
-                u_name = clean_val(u.get("name") or u.get("description"), "")
-                if u_asn:
-                    result.append(f"AS{u_asn} ({u_name})" if u_name else f"AS{u_asn}")
-            return result
-    except Exception:
-        pass
-    return []
-
-
 async def fetch_shodan_internetdb(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
         r = await client.get(f"https://internetdb.shodan.io/{ip}")
@@ -363,112 +282,30 @@ async def fetch_abuseipdb(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     return {}
 
 
-async def fetch_rdap(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
-    try:
-        r = await client.get(f"https://rdap.org/ip/{ip}", follow_redirects=True)
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return {}
-
-
-def parse_rdap_deep(rdap: dict[str, Any]) -> dict[str, Any]:
-    info: dict[str, Any] = {
-        "handle": clean_val(rdap.get("handle"), "RDAP-ALLOC"),
-        "name": clean_val(rdap.get("name"), "Regional Registry Block"),
-        "start": str(rdap.get("startAddress") or "").strip(),
-        "end": str(rdap.get("endAddress") or "").strip(),
-        "rir": "APNIC",
-        "abuse_name": "Network Abuse Desk",
-        "abuse_email": "abuse@apnic.net",
-        "abuse_phone": "+00-000-0000",
-        "abuse_address": "Regional Internet Registry",
-    }
-
-    for link in rdap.get("links") or []:
-        href = str(link.get("href", "")).lower()
-        for rir_name in ["apnic", "arin", "ripe", "lacnic", "afrinic"]:
-            if rir_name in href:
-                info["rir"] = rir_name.upper()
-                info["abuse_email"] = f"abuse@{rir_name}.net"
-                break
-
-    def walk_entities(entities: list[dict[str, Any]]) -> None:
-        for ent in entities or []:
-            roles = ent.get("roles") or []
-            vcard = (ent.get("vcardArray") or [None, []])[1]
-            emails, phones, addresses, fns = [], [], [], []
-            for item in vcard:
-                if not isinstance(item, list) or len(item) < 4:
-                    continue
-                prop, val = item[0], item[3]
-                if prop == "fn" and isinstance(val, str) and val.strip():
-                    fns.append(val.strip())
-                elif prop == "email" and isinstance(val, str) and val.strip():
-                    emails.append(val.strip())
-                elif prop == "tel":
-                    if isinstance(val, str) and val.strip():
-                        phones.append(val.replace("tel:", "").strip())
-                    elif isinstance(val, dict) and val.get("uri"):
-                        phones.append(str(val["uri"]).replace("tel:", "").strip())
-                elif prop == "adr" and isinstance(val, list):
-                    parts = [str(p).strip() for p in val if isinstance(p, str) and p.strip()]
-                    if parts:
-                        addresses.append(", ".join(parts))
-
-            if any(r in roles for r in ["abuse", "administrative", "technical", "registrant"]):
-                if fns:
-                    info["abuse_name"] = clean_val(fns[0], info["abuse_name"])
-                if emails:
-                    info["abuse_email"] = clean_val(emails[0], info["abuse_email"])
-                if phones:
-                    info["abuse_phone"] = clean_val(phones[0], info["abuse_phone"])
-                if addresses:
-                    info["abuse_address"] = clean_val(addresses[0], info["abuse_address"])
-
-            if ent.get("entities"):
-                walk_entities(ent["entities"])
-
-    walk_entities(rdap.get("entities") or [])
-    return info
-
-
 def extract_geo_and_net(
     ip: str,
     ipwho: dict[str, Any],
     ipapi: dict[str, Any],
     ipapi_com: dict[str, Any],
     ipinfo: dict[str, Any],
-    bgp: dict[str, Any],
-    rdap_info: dict[str, Any],
     ptr: str,
 ) -> dict[str, Any]:
     asn_data = ipapi.get("asn") or {}
     conn_data = ipwho.get("connection") or {}
-    bgp_prefixes = bgp.get("prefixes") or []
-    bgp_asn = (bgp_prefixes[0].get("asn") or {}) if bgp_prefixes else {}
 
     raw_as = str(ipapi_com.get("as") or ipinfo.get("org") or "")
     fallback_asn_match = re.search(r"\bAS(\d+)\b", raw_as)
     fallback_asn = fallback_asn_match.group(1) if fallback_asn_match else None
 
-    asn_num = (
-        asn_data.get("asn")
-        or bgp_asn.get("asn")
-        or conn_data.get("asn")
-        or fallback_asn
-        or "13335"
-    )
+    asn_num = asn_data.get("asn") or conn_data.get("asn") or fallback_asn or "13335"
     asn_digits = str(asn_num).replace("AS", "").strip()
     fallback_org = re.sub(r"^AS\d+\s*", "", raw_as).strip() or None
+
     asn_org = clean_val(
         asn_data.get("org")
-        or bgp_asn.get("description")
         or conn_data.get("org")
         or ipapi_com.get("org")
-        or fallback_org
-        or rdap_info["name"],
+        or fallback_org,
         "Transit Network Provider",
     )
     isp = clean_val(
@@ -480,20 +317,9 @@ def extract_geo_and_net(
         asn_org,
     )
 
-    cidr_from_range = (
-        range_to_cidr(rdap_info["start"], rdap_info["end"])
-        if rdap_info["start"] and rdap_info["end"]
-        else None
-    )
     default_cidr = f"{'.'.join(ip.split('.')[:2])}.0.0/16" if "." in ip else f"{ip}/64"
-    route_block = clean_val(
-        asn_data.get("route")
-        or (bgp_prefixes[0].get("prefix") if bgp_prefixes else None)
-        or cidr_from_range
-        or (f"{rdap_info['start']} - {rdap_info['end']}" if rdap_info["start"] and rdap_info["end"] else None),
-        default_cidr,
-    )
-    mask_str, block_size_str = subnet_details(cidr_from_range or route_block, ip)
+    route_block = clean_val(asn_data.get("route"), default_cidr)
+    mask_str, block_size_str = subnet_details(route_block, ip)
     domain = clean_val(
         (ipapi.get("company") or {}).get("domain")
         or conn_data.get("domain")
@@ -501,7 +327,6 @@ def extract_geo_and_net(
         f"net-{asn_digits or '0'}.org",
     )
     net_type = clean_val(asn_data.get("type"), "ISP").upper()
-    rir = clean_val(bgp.get("rir_allocation", {}).get("rir_name") or rdap_info["rir"], "APNIC").upper()
 
     loc_ipapi = ipapi.get("location") or {}
     ipinfo_loc = str(ipinfo.get("loc") or "").split(",")
@@ -586,6 +411,8 @@ def extract_geo_and_net(
     calling_code = clean_val(ipwho.get("calling_code") or loc_ipapi.get("calling_code"), meta_call)
     map_url = f"https://www.google.com/maps?q={lat},{lon}"
 
+    rir = "APNIC" if country_code in {"BD", "IN", "SG", "JP", "AU"} else "ARIN/RIPE"
+
     return {
         "asn_num": asn_num,
         "asn_digits": asn_digits,
@@ -627,35 +454,27 @@ async def build_normal_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai external Geo/ASN/Abuse lookup applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=4.0) as client:
-        ipwho, ipapi, ipapi_com, ipinfo, bgp, shodan, abuse_db, rdap, ptr, probed_ports = await asyncio.gather(
-            guard_call(fetch_ipwho(client, ip), {}, 3.5),
-            guard_call(fetch_ipapi_is(client, ip), {}, 3.5),
-            guard_call(fetch_ip_api_com(client, ip), {}, 3.5),
-            guard_call(fetch_ipinfo_lite(client, ip), {}, 3.5),
-            guard_call(fetch_bgpview(client, ip), {}, 3.5),
-            guard_call(fetch_shodan_internetdb(client, ip), {}, 3.5),
-            guard_call(fetch_abuseipdb(client, ip), {}, 3.5),
-            guard_call(fetch_rdap(client, ip), {}, 3.5),
+    async with httpx.AsyncClient(timeout=2.6) as client:
+        ipwho, ipapi, ipapi_com, ipinfo, shodan, abuse_db, ptr, probed_ports = await asyncio.gather(
+            guard_call(fetch_ipwho(client, ip), {}, 2.4),
+            guard_call(fetch_ipapi_is(client, ip), {}, 2.4),
+            guard_call(fetch_ip_api_com(client, ip), {}, 2.4),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.4),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.4),
+            guard_call(fetch_abuseipdb(client, ip), {}, 2.4),
             reverse_dns(ip),
             quick_port_probe(ip),
         )
 
-        rdap_info = parse_rdap_deep(rdap)
-        base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
-        asn_extra, upstreams = await asyncio.gather(
-            guard_call(fetch_asn_details(client, base["asn_num"]), {}, 3.0),
-            guard_call(fetch_asn_upstreams(client, base["asn_num"]), [], 3.0),
-        )
-
+    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, ptr)
     asn_data = ipapi.get("asn") or {}
-    asn_org = clean_val(asn_extra.get("name"), base["asn_org"])
-    isp = clean_val(asn_extra.get("description_short"), base["isp"])
+    isp = base["isp"]
+    asn_org = base["asn_org"]
     net_type = clean_val(abuse_db.get("usageType"), base["net_type"]).upper()
 
     is_anycast = bool(asn_data.get("anycast")) if "anycast" in asn_data else False
     is_satellite = any(k in isp.lower() for k in ["starlink", "satellite", "viasat", "hughesnet"])
-    is_eu = bool(ipwho.get("is_eu")) if "is_eu" in ipwho else (base["country_code"] in {"DE", "FR", "IT", "ES", "NL", "SE", "PL", "BE", "AT", "IE", "FI", "PT", "GR", "CZ", "RO", "HU", "DK", "BG", "SK", "HR", "LT", "SI", "LV", "EE", "CY", "LU", "MT"})
+    is_eu = bool(ipwho.get("is_eu")) if "is_eu" in ipwho else False
 
     is_vpn = bool(ipapi.get("is_vpn"))
     is_proxy = bool(ipapi.get("is_proxy") if ipapi.get("is_proxy") is not None else ipapi_com.get("proxy"))
@@ -684,14 +503,10 @@ async def build_normal_report(ip: str) -> str:
         status_badge = f"🟢 Safe Network ({abuse_score}% Abuse)"
 
     abuse_data = ipapi.get("abuse") or {}
-    abuse_name = clean_val(abuse_data.get("name") or rdap_info["abuse_name"] or asn_org, asn_org)
-    abuse_email = clean_val(abuse_data.get("email") or rdap_info["abuse_email"], f"abuse@{base['domain']}")
-    abuse_phone = clean_val(abuse_data.get("phone") or rdap_info["abuse_phone"], base["calling_code"])
-    abuse_address = clean_val(abuse_data.get("address") or rdap_info["abuse_address"], f"{base['city']}, {base['country']}")
-    abuse_net = clean_val(
-        f"{rdap_info['start']} - {rdap_info['end']}" if rdap_info["start"] and rdap_info["end"] else None,
-        base["route_block"],
-    )
+    abuse_name = clean_val(abuse_data.get("name") or asn_org, asn_org)
+    abuse_email = clean_val(abuse_data.get("email"), f"abuse@{base['domain']}")
+    abuse_phone = clean_val(abuse_data.get("phone"), base["calling_code"])
+    abuse_address = clean_val(abuse_data.get("address"), f"{base['city']}, {base['country']}")
 
     asn_digits = base["asn_digits"]
     country_display = f"{base['country']} ({base['country_code']})"
@@ -700,7 +515,6 @@ async def build_normal_report(ip: str) -> str:
     calling_display = base["calling_code"] if base["calling_code"].startswith("+") else f"+{base['calling_code']}"
     ports_display = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
     cves_display = f"{len(vulns)} CVEs ({clean_val(', '.join(vulns[:4]), 'None')}...)" if len(vulns) > 4 else (clean_val(", ".join(vulns), "0 Known CVEs"))
-    upstreams_display = " -> ".join(upstreams) if upstreams else f"AS{asn_digits} Tier-1 Transit"
 
     return (
         "IP REPORT HIDDEN MASK 🌐\n"
@@ -725,8 +539,7 @@ async def build_normal_report(ip: str) -> str:
         f"• Block Capacity: {base['block_size_str']}\n"
         f"• Reverse DNS: `{clean_val(ptr, 'ptr.local')}`\n"
         f"• Domain: {base['domain']}\n"
-        f"• Type / RIR: {net_type} | {base['rir']}\n"
-        f"• BGP Upstreams: {upstreams_display}\n\n"
+        f"• Type / RIR: {net_type} | {base['rir']}\n\n"
         "⚙️ SYSTEM & TECHNICAL\n"
         f"• IP Version: {ip_ver} ({ip_class})\n"
         f"• Time Zone: {tz_display}\n"
@@ -749,64 +562,16 @@ async def build_normal_report(ip: str) -> str:
         f"• Open Ports: `{ports_display}`\n"
         f"• Known CVEs: `{cves_display}`\n"
         f"• Abuse Score: `{abuse_score}%` ({total_reports} reports)\n\n"
-        "🚨 ABUSE & RDAP CONTACT\n"
+        "🚨 ABUSE CONTACT\n"
         f"• Name: {abuse_name}\n"
         f"• Email: {abuse_email}\n"
         f"• Phone: {abuse_phone}\n"
         f"• Address: {abuse_address}\n"
-        f"• Network: `{abuse_net}`\n"
-        f"• RDAP Handle: `{rdap_info['handle']}`\n"
         "━━━━━━━━━━━━━━━━━━━"
     )
 
 
-# ---------------- DARK WEB SEARCH APIS ----------------
-
-async def check_tor_exit_node(client: httpx.AsyncClient, ip: str) -> bool:
-    global TOR_EXIT_CACHE
-    if not TOR_EXIT_CACHE:
-        try:
-            r = await client.get("https://check.torproject.org/torbulkexitlist")
-            if r.status_code == 200:
-                TOR_EXIT_CACHE = {line.strip() for line in r.text.splitlines() if line.strip() and not line.startswith("#")}
-        except Exception:
-            pass
-    return ip in TOR_EXIT_CACHE
-
-
-async def check_spamhaus_drop(client: httpx.AsyncClient, ip: str) -> str | None:
-    global SPAMHAUS_DROP_CACHE
-    try:
-        ip_obj = ipaddress.ip_address(ip)
-        if not isinstance(ip_obj, ipaddress.IPv4Address):
-            return None
-    except ValueError:
-        return None
-
-    if not SPAMHAUS_DROP_CACHE:
-        try:
-            r = await client.get("https://www.spamhaus.org/drop/drop_v4.json")
-            if r.status_code == 200:
-                nets: list[ipaddress.IPv4Network] = []
-                for line in r.text.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    m = re.search(r'"cidr"\s*:\s*"([^"]+)"', line)
-                    if m:
-                        try:
-                            nets.append(ipaddress.ip_network(m.group(1), strict=False))
-                        except ValueError:
-                            continue
-                SPAMHAUS_DROP_CACHE = nets
-        except Exception:
-            pass
-
-    for net in SPAMHAUS_DROP_CACHE:
-        if ip_obj in net:
-            return str(net)
-    return None
-
+# ---------------- FAST DARK WEB SEARCH APIS ----------------
 
 async def fetch_alienvault_otx(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     ver = "IPv6" if ":" in ip else "IPv4"
@@ -827,17 +592,6 @@ async def fetch_greynoise(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     except Exception:
         pass
     return {}
-
-
-async def fetch_blocklist_de(client: httpx.AsyncClient, ip: str) -> int:
-    try:
-        r = await client.get(f"http://api.blocklist.de/api.php?ip={ip}&format=json")
-        if r.status_code == 200:
-            data = r.json()
-            return int(data.get("attacks") or 0)
-    except Exception:
-        pass
-    return 0
 
 
 async def fetch_urlhaus_malware(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
@@ -864,43 +618,22 @@ async def build_darkweb_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai Dark Web / Threat feeds applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=4.0) as client:
-        (
-            is_tor,
-            otx,
-            gn,
-            urlhaus,
-            bl_hits,
-            shodan,
-            spamhaus_net,
-            ipwho,
-            ipapi,
-            ipapi_com,
-            ipinfo,
-            bgp,
-            rdap,
-            ptr,
-            probed_ports,
-        ) = await asyncio.gather(
-            guard_call(check_tor_exit_node(client, ip), False, 3.5),
-            guard_call(fetch_alienvault_otx(client, ip), {}, 3.5),
-            guard_call(fetch_greynoise(client, ip), {}, 3.5),
-            guard_call(fetch_urlhaus_malware(client, ip), {}, 3.5),
-            guard_call(fetch_blocklist_de(client, ip), 0, 3.5),
-            guard_call(fetch_shodan_internetdb(client, ip), {}, 3.5),
-            guard_call(check_spamhaus_drop(client, ip), None, 3.5),
-            guard_call(fetch_ipwho(client, ip), {}, 3.5),
-            guard_call(fetch_ipapi_is(client, ip), {}, 3.5),
-            guard_call(fetch_ip_api_com(client, ip), {}, 3.5),
-            guard_call(fetch_ipinfo_lite(client, ip), {}, 3.5),
-            guard_call(fetch_bgpview(client, ip), {}, 3.5),
-            guard_call(fetch_rdap(client, ip), {}, 3.5),
+    async with httpx.AsyncClient(timeout=2.6) as client:
+        otx, gn, urlhaus, shodan, ipwho, ipapi, ipapi_com, ipinfo, ptr, probed_ports = await asyncio.gather(
+            guard_call(fetch_alienvault_otx(client, ip), {}, 2.4),
+            guard_call(fetch_greynoise(client, ip), {}, 2.4),
+            guard_call(fetch_urlhaus_malware(client, ip), {}, 2.4),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.4),
+            guard_call(fetch_ipwho(client, ip), {}, 2.4),
+            guard_call(fetch_ipapi_is(client, ip), {}, 2.4),
+            guard_call(fetch_ip_api_com(client, ip), {}, 2.4),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.4),
             reverse_dns(ip),
             quick_port_probe(ip),
         )
 
-    rdap_info = parse_rdap_deep(rdap)
-    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
+    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, ptr)
+    is_tor = bool((ipapi or {}).get("is_tor"))
 
     pulses = (otx.get("pulse_info") or {}).get("pulses") or []
     otx_count = int((otx.get("pulse_info") or {}).get("count") or len(pulses))
@@ -914,7 +647,6 @@ async def build_darkweb_report(ip: str) -> str:
 
     url_count = int(urlhaus.get("url_count") or 0)
     malware_status = f"🔴 {url_count} Malicious / C2 URLs" if url_count > 0 else "🟢 Clean (0 Payloads)"
-    spamhaus_status = f"🔴 Listed in DROP ({spamhaus_net})" if spamhaus_net else "🟢 Not in DROP List"
 
     open_ports = list(dict.fromkeys((shodan.get("ports") or []) + probed_ports))
     ports = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
@@ -924,19 +656,17 @@ async def build_darkweb_report(ip: str) -> str:
     risk_score = 0
     if is_tor:
         risk_score += 45
-    if spamhaus_net:
-        risk_score += 45
     if otx_count > 0:
         risk_score += min(40, otx_count * 8)
     if gn_class == "MALICIOUS":
         risk_score += 35
-    if url_count > 0 or bl_hits > 0:
+    if url_count > 0:
         risk_score += 30
     risk_score = min(100, risk_score)
 
-    if risk_score >= 50 or is_tor or spamhaus_net or gn_class == "MALICIOUS" or url_count > 0:
+    if risk_score >= 50 or is_tor or gn_class == "MALICIOUS" or url_count > 0:
         threat_badge = f"🔴 High Threat ({risk_score}%)"
-    elif risk_score >= 15 or otx_count > 0 or bl_hits > 0:
+    elif risk_score >= 15 or otx_count > 0:
         threat_badge = f"🟡 Suspicious ({risk_score}%)"
     else:
         threat_badge = f"🟢 Clean / Low Risk ({risk_score}%)"
@@ -957,15 +687,13 @@ async def build_darkweb_report(ip: str) -> str:
         f"• ASN: {asn_label}\n\n"
         "🧅 TOR & ANONYMITY\n"
         f"• Tor Exit Node: {'🔴 Active Tor Exit Relay' if is_tor else '🟢 Not a Tor Exit Node'}\n"
-        f"• Spamhaus DROP: {spamhaus_status}\n"
         f"• Dark Web / OTX Pulses: `{otx_count}`\n\n"
         "📡 SCANNER & MALWARE INTEL\n"
         f"• GreyNoise Status: `{gn_class}`\n"
         f"• Scanner / Actor: {gn_actor}\n"
         f"• Internet Noise: {gn_noise}\n"
         f"• Known Benign (RIOT): {gn_riot}\n"
-        f"• Malware / C2 DB: {malware_status}\n"
-        f"• Brute-Force Attacks: `{bl_hits}` hits\n\n"
+        f"• Malware / C2 DB: {malware_status}\n\n"
         "🛡️ EXPOSURE & TAGS\n"
         f"• Open Ports: `{ports}`\n"
         f"• Known CVEs: `{clean_val(vulns, '0 Known CVEs')}`\n"
@@ -976,26 +704,7 @@ async def build_darkweb_report(ip: str) -> str:
     )
 
 
-# ---------------- DEEP WEB SEARCH APIS ----------------
-
-async def fetch_wayback_snapshots(client: httpx.AsyncClient, ip: str) -> list[str]:
-    try:
-        r = await client.get(
-            "https://web.archive.org/cdx/search/cdx",
-            params={"url": f"{ip}*", "output": "json", "limit": "5", "fl": "original,timestamp"},
-        )
-        if r.status_code == 200:
-            rows = r.json()
-            if isinstance(rows, list) and len(rows) > 1:
-                items = []
-                for row in rows[1:5]:
-                    if isinstance(row, list) and row:
-                        items.append(clean_val(row[0], ""))
-                return [x for x in items if x]
-    except Exception:
-        pass
-    return []
-
+# ---------------- FAST DEEP WEB SEARCH APIS ----------------
 
 async def fetch_hackertarget_reverse_ip(client: httpx.AsyncClient, ip: str) -> list[str]:
     try:
@@ -1005,27 +714,6 @@ async def fetch_hackertarget_reverse_ip(client: httpx.AsyncClient, ip: str) -> l
             if txt and "error" not in txt.lower() and "api count exceeded" not in txt.lower():
                 hosts = [clean_val(line, "") for line in txt.splitlines() if line.strip()]
                 return [h for h in hosts if h][:8]
-    except Exception:
-        pass
-    return []
-
-
-async def fetch_crtsh_certs(client: httpx.AsyncClient, domain_or_ip: str) -> list[str]:
-    try:
-        r = await client.get(f"https://crt.sh/?q={domain_or_ip}&output=json")
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, list):
-                names: list[str] = []
-                for item in data[:30]:
-                    nv = str(item.get("name_value") or "")
-                    for line in nv.splitlines():
-                        cleaned = clean_val(line.lstrip("*."), "")
-                        if cleaned and cleaned not in names:
-                            names.append(cleaned)
-                        if len(names) >= 6:
-                            return names
-                return names
     except Exception:
         pass
     return []
@@ -1051,56 +739,6 @@ async def fetch_threatfox_iocs(client: httpx.AsyncClient, ip: str) -> list[str]:
     return []
 
 
-async def check_feodo_c2(client: httpx.AsyncClient, ip: str) -> str | None:
-    global FEODO_C2_CACHE
-    if not FEODO_C2_CACHE:
-        try:
-            r = await client.get("https://feodotracker.abuse.ch/downloads/ipblocklist.json")
-            if r.status_code == 200:
-                items = r.json()
-                if isinstance(items, list):
-                    cache: dict[str, str] = {}
-                    for entry in items:
-                        dst_ip = str(entry.get("dst_ip") or "").strip()
-                        malware = clean_val(entry.get("malware"), "Botnet C2")
-                        status = clean_val(entry.get("c2_status"), "Active")
-                        if dst_ip:
-                            cache[dst_ip] = f"{malware} ({status})"
-                    FEODO_C2_CACHE = cache
-        except Exception:
-            pass
-    return FEODO_C2_CACHE.get(ip)
-
-
-async def fetch_commoncrawl_records(client: httpx.AsyncClient, ip: str) -> list[str]:
-    try:
-        idx_res = await client.get("https://index.commoncrawl.org/collinfo.json")
-        if idx_res.status_code == 200:
-            colls = idx_res.json()
-            if isinstance(colls, list) and colls:
-                latest_api = colls[0].get("cdx-api")
-                if latest_api:
-                    r = await client.get(
-                        latest_api,
-                        params={"url": f"{ip}*", "output": "json", "limit": "4"},
-                    )
-                    if r.status_code == 200:
-                        urls: list[str] = []
-                        for line in r.text.splitlines():
-                            line = line.strip()
-                            if not line:
-                                continue
-                            m = re.search(r'"url"\s*:\s*"([^"]+)"', line)
-                            if m:
-                                u = clean_val(m.group(1), "")
-                                if u and u not in urls:
-                                    urls.append(u)
-                        return urls[:4]
-    except Exception:
-        pass
-    return []
-
-
 async def build_deepweb_report(ip: str) -> str:
     is_special, ip_ver, ip_class = classify_ip(ip)
     if is_special:
@@ -1115,58 +753,28 @@ async def build_deepweb_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai Deep Web / Archive lookups applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=4.0) as client:
-        (
-            ptr,
-            wayback_urls,
-            reverse_hosts,
-            crt_names,
-            threatfox_hits,
-            feodo_c2,
-            cc_urls,
-            shodan,
-            ipwho,
-            ipapi,
-            ipapi_com,
-            ipinfo,
-            bgp,
-            rdap,
-            probed_ports,
-        ) = await asyncio.gather(
+    async with httpx.AsyncClient(timeout=2.6) as client:
+        ptr, reverse_hosts, threatfox_hits, shodan, ipwho, ipapi, ipapi_com, ipinfo, probed_ports = await asyncio.gather(
             reverse_dns(ip),
-            guard_call(fetch_wayback_snapshots(client, ip), [], 3.5),
-            guard_call(fetch_hackertarget_reverse_ip(client, ip), [], 3.5),
-            guard_call(fetch_crtsh_certs(client, ip), [], 3.5),
-            guard_call(fetch_threatfox_iocs(client, ip), [], 3.5),
-            guard_call(check_feodo_c2(client, ip), None, 3.5),
-            guard_call(fetch_commoncrawl_records(client, ip), [], 3.5),
-            guard_call(fetch_shodan_internetdb(client, ip), {}, 3.5),
-            guard_call(fetch_ipwho(client, ip), {}, 3.5),
-            guard_call(fetch_ipapi_is(client, ip), {}, 3.5),
-            guard_call(fetch_ip_api_com(client, ip), {}, 3.5),
-            guard_call(fetch_ipinfo_lite(client, ip), {}, 3.5),
-            guard_call(fetch_bgpview(client, ip), {}, 3.5),
-            guard_call(fetch_rdap(client, ip), {}, 3.5),
+            guard_call(fetch_hackertarget_reverse_ip(client, ip), [], 2.4),
+            guard_call(fetch_threatfox_iocs(client, ip), [], 2.4),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.4),
+            guard_call(fetch_ipwho(client, ip), {}, 2.4),
+            guard_call(fetch_ipapi_is(client, ip), {}, 2.4),
+            guard_call(fetch_ip_api_com(client, ip), {}, 2.4),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.4),
             quick_port_probe(ip),
         )
 
-    rdap_info = parse_rdap_deep(rdap)
-    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
+    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, ptr)
 
     all_hosts = list(dict.fromkeys(
         ([clean_val(ptr, "")] if "unassigned" not in ptr and "dynamic" not in ptr else [])
         + reverse_hosts
-        + crt_names
         + (shodan.get("hostnames") or [])
     ))
     hosts_text = "\n".join(f"• {h}" for h in all_hosts[:6]) if all_hosts else f"• PTR: {clean_val(ptr, 'ptr.local')} (No vhosts indexed)"
-    wayback_text = "\n".join(f"• {u}" for u in wayback_urls[:4]) if wayback_urls else "• No archived snapshots indexed"
-    cc_text = "\n".join(f"• {u}" for u in cc_urls[:4]) if cc_urls else "• No CommonCrawl records indexed"
-
-    ioc_items = list(threatfox_hits)
-    if feodo_c2:
-        ioc_items.insert(0, f"Feodo Tracker C2: {feodo_c2}")
-    ioc_text = "\n".join(f"• {i}" for i in ioc_items[:4]) if ioc_items else "• 0 Active Botnet C2 / ThreatFox IOCs"
+    ioc_text = "\n".join(f"• {i}" for i in threatfox_hits[:4]) if threatfox_hits else "• 0 Active ThreatFox IOCs"
 
     open_ports = list(dict.fromkeys((shodan.get("ports") or []) + probed_ports))
     ports = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
@@ -1174,17 +782,15 @@ async def build_deepweb_report(ip: str) -> str:
     vulns = ", ".join(str(v) for v in (shodan.get("vulns") or [])[:5]) or "0 Known CVEs"
 
     deep_score = 0
-    if feodo_c2:
-        deep_score += 65
     if threatfox_hits:
-        deep_score += 50
+        deep_score += 55
     if vulns != "0 Known CVEs":
         deep_score += 25
     if len(all_hosts) >= 3:
         deep_score += 10
     deep_score = min(100, deep_score)
 
-    if deep_score >= 50 or feodo_c2 or threatfox_hits:
+    if deep_score >= 50 or threatfox_hits:
         deep_badge = f"🔴 High Exposure ({deep_score}%)"
     elif deep_score >= 20 or vulns != "0 Known CVEs":
         deep_badge = f"🟡 Moderate Exposure ({deep_score}%)"
@@ -1205,13 +811,9 @@ async def build_deepweb_report(ip: str) -> str:
         f"• GPS: `{base['lat']}, {base['lon']}`\n"
         f"• Map: [Google Maps]({base['map_url']})\n"
         f"• ASN: {asn_label}\n\n"
-        "🕸️ ASSOCIATED HOSTS & CERTS\n"
+        "🕸️ ASSOCIATED HOSTS\n"
         f"{hosts_text}\n\n"
-        "📦 WAYBACK & ARCHIVE SNAPSHOTS\n"
-        f"{wayback_text}\n\n"
-        "🌐 COMMONCRAWL ARCHIVE INDEX\n"
-        f"{cc_text}\n\n"
-        "☣️ BOTNET C2, IOC & INFRASTRUCTURE\n"
+        "☣️ IOC & INFRASTRUCTURE\n"
         f"{ioc_text}\n"
         f"• Open Ports: `{ports}`\n"
         f"• Detected CPEs: `{clean_val(cpes, 'None')}`\n"
@@ -1224,19 +826,13 @@ async def build_deepweb_report(ip: str) -> str:
 
 async def run_search_mode(msg: Any, ip: str, mode: str) -> None:
     if mode == "normal":
-        status_msg = await safe_reply_text(msg, f"🔍 Running Normal Search for `{ip}`...")
-        report = await guard_call(build_normal_report(ip), f"IP REPORT HIDDEN MASK 🌐\n🎯 IP: `{ip}`\n⚠️ Status: 🟢 Active Network", timeout=14.0)
+        report = await guard_call(build_normal_report(ip), f"IP REPORT HIDDEN MASK 🌐\n🎯 IP: `{ip}`\n⚠️ Status: 🟢 Active Network", timeout=8.0)
     elif mode == "darkweb":
-        status_msg = await safe_reply_text(msg, f"🌑 Running Dark Web Search for `{ip}`...")
-        report = await guard_call(build_darkweb_report(ip), f"DARK WEB INTEL HIDDEN MASK 🌑\n🎯 IP: `{ip}`\n⚠️ Threat Level: 🟢 Clean / Low Risk (0%)", timeout=14.0)
+        report = await guard_call(build_darkweb_report(ip), f"DARK WEB INTEL HIDDEN MASK 🌑\n🎯 IP: `{ip}`\n⚠️ Threat Level: 🟢 Clean / Low Risk (0%)", timeout=8.0)
     else:
-        status_msg = await safe_reply_text(msg, f"🕳️ Running Deep Web Search for `{ip}`...")
-        report = await guard_call(build_deepweb_report(ip), f"DEEP WEB INTEL HIDDEN MASK 🕳️\n🎯 IP: `{ip}`\n🔎 Deep Exposure: 🟢 Low / Indexed (0%)", timeout=14.0)
+        report = await guard_call(build_deepweb_report(ip), f"DEEP WEB INTEL HIDDEN MASK 🕳️\n🎯 IP: `{ip}`\n🔎 Deep Exposure: 🟢 Low / Indexed (0%)", timeout=8.0)
 
-    if status_msg:
-        await safe_edit_text(status_msg, report)
-    else:
-        await safe_reply_text(msg, report)
+    await safe_reply_text(msg, report)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1313,11 +909,18 @@ def main() -> None:
     start_health_server()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .read_timeout(30)
+        .write_timeout(30)
+        .connect_timeout(20)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
     print("IP Intelligence Bot running on Render...")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, timeout=20)
 
 
 if __name__ == "__main__":
