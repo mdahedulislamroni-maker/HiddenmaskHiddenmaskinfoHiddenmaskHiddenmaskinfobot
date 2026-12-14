@@ -36,6 +36,7 @@ COUNTRY_META: dict[str, tuple[str, str, str, str]] = {
 TOR_EXIT_CACHE: set[str] = set()
 SPAMHAUS_DROP_CACHE: list[ipaddress.IPv4Network] = []
 FEODO_C2_CACHE: dict[str, str] = {}
+LAST_MODE_BY_IP: dict[str, str] = {}
 
 
 def get_allowed_chat_id() -> int | None:
@@ -132,6 +133,36 @@ async def reverse_dns(ip: str) -> str:
         return f"ptr-{ip.replace('.', '-')}.unassigned"
 
 
+async def quick_port_probe(ip: str) -> list[int]:
+    try:
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.version != 4:
+            return []
+    except ValueError:
+        return []
+
+    common_ports = [80, 443, 53, 22, 8080, 8443]
+    loop = asyncio.get_running_loop()
+
+    async def probe(port: int) -> int | None:
+        def _conn() -> int | None:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.6)
+            try:
+                if s.connect_ex((ip, port)) == 0:
+                    return port
+            except Exception:
+                pass
+            finally:
+                s.close()
+            return None
+
+        return await loop.run_in_executor(None, _conn)
+
+    results = await asyncio.gather(*(probe(p) for p in common_ports))
+    return [p for p in results if p is not None]
+
+
 def flag_icon(val: bool | None) -> str:
     if val is True:
         return "🔴 Yes"
@@ -170,8 +201,8 @@ async def safe_edit_text(msg: Any, text: str, reply_markup: InlineKeyboardMarkup
         )
 
 
-def search_mode_keyboard(ip: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def search_mode_keyboard(ip: str, include_check_again: bool = False) -> InlineKeyboardMarkup:
+    rows = [
         [
             InlineKeyboardButton("Normal Search", callback_data=f"normal:{ip}"),
             InlineKeyboardButton("Dark Web Search", callback_data=f"darkweb:{ip}"),
@@ -179,10 +210,15 @@ def search_mode_keyboard(ip: str) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("Deep Web", callback_data=f"deepweb:{ip}"),
         ],
-    ])
+    ]
+    if include_check_again:
+        rows.append([
+            InlineKeyboardButton("Check Again", callback_data=f"again:{ip}"),
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
-# ---------------- NORMAL SEARCH APIS ----------------
+# ---------------- SHARED GEO & NETWORK APIS ----------------
 
 async def fetch_ipwho(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
@@ -372,60 +408,37 @@ def parse_rdap_deep(rdap: dict[str, Any]) -> dict[str, Any]:
     return info
 
 
-async def build_normal_report(ip: str) -> str:
-    is_special, ip_ver, ip_class = classify_ip(ip)
-    if is_special:
-        return (
-            "IP REPORT HIDDEN MASK 🌐\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            f"🎯 IP: `{ip}`\n"
-            f"🔢 Protocol: {ip_ver}\n"
-            f"🏷️ Class: {ip_class}\n"
-            "⚠️ Status: 🟡 Bogon / Non-Routable IP\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            "Ei IP public internet-e routed noy, tai external Geo/ASN/Abuse lookup applicable noy."
-        )
+def extract_geo_and_net(
+    ip: str,
+    ipwho: dict[str, Any],
+    ipapi: dict[str, Any],
+    ipapi_com: dict[str, Any],
+    ipinfo: dict[str, Any],
+    bgp: dict[str, Any],
+    rdap_info: dict[str, Any],
+    ptr: str,
+) -> dict[str, Any]:
+    asn_data = ipapi.get("asn") or {}
+    conn_data = ipwho.get("connection") or {}
+    bgp_prefixes = bgp.get("prefixes") or []
+    bgp_asn = (bgp_prefixes[0].get("asn") or {}) if bgp_prefixes else {}
 
-    async with httpx.AsyncClient(timeout=12) as client:
-        ipwho, ipapi, ipapi_com, ipinfo, bgp, shodan, abuse_db, rdap, ptr = await asyncio.gather(
-            fetch_ipwho(client, ip),
-            fetch_ipapi_is(client, ip),
-            fetch_ip_api_com(client, ip),
-            fetch_ipinfo_lite(client, ip),
-            fetch_bgpview(client, ip),
-            fetch_shodan_internetdb(client, ip),
-            fetch_abuseipdb(client, ip),
-            fetch_rdap(client, ip),
-            reverse_dns(ip),
-        )
+    raw_as = str(ipapi_com.get("as") or ipinfo.get("org") or "")
+    fallback_asn_match = re.search(r"\bAS(\d+)\b", raw_as)
+    fallback_asn = fallback_asn_match.group(1) if fallback_asn_match else None
 
-        rdap_info = parse_rdap_deep(rdap)
-        asn_data = ipapi.get("asn") or {}
-        conn_data = ipwho.get("connection") or {}
-        bgp_prefixes = bgp.get("prefixes") or []
-        bgp_asn = (bgp_prefixes[0].get("asn") or {}) if bgp_prefixes else {}
-
-        raw_as = str(ipapi_com.get("as") or ipinfo.get("org") or "")
-        fallback_asn_match = re.search(r"\bAS(\d+)\b", raw_as)
-        fallback_asn = fallback_asn_match.group(1) if fallback_asn_match else None
-
-        asn_num = (
-            asn_data.get("asn")
-            or bgp_asn.get("asn")
-            or conn_data.get("asn")
-            or fallback_asn
-            or "13335"
-        )
-        asn_extra, upstreams = await asyncio.gather(
-            fetch_asn_details(client, asn_num),
-            fetch_asn_upstreams(client, asn_num),
-        )
-
+    asn_num = (
+        asn_data.get("asn")
+        or bgp_asn.get("asn")
+        or conn_data.get("asn")
+        or fallback_asn
+        or "13335"
+    )
+    asn_digits = str(asn_num).replace("AS", "").strip()
     fallback_org = re.sub(r"^AS\d+\s*", "", raw_as).strip() or None
     asn_org = clean_val(
         asn_data.get("org")
         or bgp_asn.get("description")
-        or asn_extra.get("name")
         or conn_data.get("org")
         or ipapi_com.get("org")
         or fallback_org
@@ -436,7 +449,6 @@ async def build_normal_report(ip: str) -> str:
         asn_data.get("descr")
         or conn_data.get("isp")
         or ipapi_com.get("isp")
-        or asn_extra.get("description_short")
         or fallback_org
         or asn_org,
         asn_org,
@@ -460,9 +472,9 @@ async def build_normal_report(ip: str) -> str:
         (ipapi.get("company") or {}).get("domain")
         or conn_data.get("domain")
         or (ptr.split(".", 1)[1] if "." in ptr else None),
-        f"net-{str(asn_num).replace('AS', '')}.org",
+        f"net-{asn_digits or '0'}.org",
     )
-    net_type = clean_val(asn_data.get("type") or abuse_db.get("usageType"), "ISP").upper()
+    net_type = clean_val(asn_data.get("type"), "ISP").upper()
     rir = clean_val(bgp.get("rir_allocation", {}).get("rir_name") or rdap_info["rir"], "APNIC").upper()
 
     loc_ipapi = ipapi.get("location") or {}
@@ -546,9 +558,78 @@ async def build_normal_report(ip: str) -> str:
     utc_offset = clean_val(tz_data.get("utc"), "+06:00" if timezone == "Asia/Dhaka" else "+00:00")
     currency = clean_val((ipwho.get("currency") or {}).get("code") or loc_ipapi.get("currency_code"), meta_curr)
     calling_code = clean_val(ipwho.get("calling_code") or loc_ipapi.get("calling_code"), meta_call)
+    map_url = f"https://www.google.com/maps?q={lat},{lon}"
+
+    return {
+        "asn_num": asn_num,
+        "asn_digits": asn_digits,
+        "asn_org": asn_org,
+        "isp": isp,
+        "route_block": route_block,
+        "mask_str": mask_str,
+        "block_size_str": block_size_str,
+        "domain": domain,
+        "net_type": net_type,
+        "rir": rir,
+        "country_code": country_code,
+        "country": country,
+        "city": city,
+        "region": region,
+        "continent": continent,
+        "postal": postal,
+        "lat": lat,
+        "lon": lon,
+        "map_url": map_url,
+        "timezone": timezone,
+        "utc_offset": utc_offset,
+        "currency": currency,
+        "calling_code": calling_code,
+    }
+
+
+async def build_normal_report(ip: str) -> str:
+    is_special, ip_ver, ip_class = classify_ip(ip)
+    if is_special:
+        return (
+            "IP REPORT HIDDEN MASK 🌐\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            f"🎯 IP: `{ip}`\n"
+            f"🔢 Protocol: {ip_ver}\n"
+            f"🏷️ Class: {ip_class}\n"
+            "⚠️ Status: 🟡 Bogon / Non-Routable IP\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            "Ei IP public internet-e routed noy, tai external Geo/ASN/Abuse lookup applicable noy."
+        )
+
+    async with httpx.AsyncClient(timeout=12) as client:
+        ipwho, ipapi, ipapi_com, ipinfo, bgp, shodan, abuse_db, rdap, ptr, probed_ports = await asyncio.gather(
+            fetch_ipwho(client, ip),
+            fetch_ipapi_is(client, ip),
+            fetch_ip_api_com(client, ip),
+            fetch_ipinfo_lite(client, ip),
+            fetch_bgpview(client, ip),
+            fetch_shodan_internetdb(client, ip),
+            fetch_abuseipdb(client, ip),
+            fetch_rdap(client, ip),
+            reverse_dns(ip),
+            quick_port_probe(ip),
+        )
+
+        rdap_info = parse_rdap_deep(rdap)
+        base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
+        asn_extra, upstreams = await asyncio.gather(
+            fetch_asn_details(client, base["asn_num"]),
+            fetch_asn_upstreams(client, base["asn_num"]),
+        )
+
+    asn_data = ipapi.get("asn") or {}
+    asn_org = clean_val(asn_extra.get("name"), base["asn_org"])
+    isp = clean_val(asn_extra.get("description_short"), base["isp"])
+    net_type = clean_val(abuse_db.get("usageType"), base["net_type"]).upper()
+
     is_anycast = bool(asn_data.get("anycast")) if "anycast" in asn_data else False
     is_satellite = any(k in isp.lower() for k in ["starlink", "satellite", "viasat", "hughesnet"])
-    is_eu = bool(ipwho.get("is_eu")) if "is_eu" in ipwho else (country_code in {"DE", "FR", "IT", "ES", "NL", "SE", "PL", "BE", "AT", "IE", "FI", "PT", "GR", "CZ", "RO", "HU", "DK", "BG", "SK", "HR", "LT", "SI", "LV", "EE", "CY", "LU", "MT"})
+    is_eu = bool(ipwho.get("is_eu")) if "is_eu" in ipwho else (base["country_code"] in {"DE", "FR", "IT", "ES", "NL", "SE", "PL", "BE", "AT", "IE", "FI", "PT", "GR", "CZ", "RO", "HU", "DK", "BG", "SK", "HR", "LT", "SI", "LV", "EE", "CY", "LU", "MT"})
 
     is_vpn = bool(ipapi.get("is_vpn"))
     is_proxy = bool(ipapi.get("is_proxy") if ipapi.get("is_proxy") is not None else ipapi_com.get("proxy"))
@@ -566,7 +647,7 @@ async def build_normal_report(ip: str) -> str:
         abuse_score = 12 if (is_vpn or is_proxy or is_hosting or is_abuser) else 0
         total_reports = 1 if abuse_score > 0 else 0
 
-    open_ports = shodan.get("ports") or []
+    open_ports = list(dict.fromkeys((shodan.get("ports") or []) + probed_ports))
     vulns = shodan.get("vulns") or []
 
     if abuse_score >= 50 or is_tor or is_abuser:
@@ -578,20 +659,20 @@ async def build_normal_report(ip: str) -> str:
 
     abuse_data = ipapi.get("abuse") or {}
     abuse_name = clean_val(abuse_data.get("name") or rdap_info["abuse_name"] or asn_org, asn_org)
-    abuse_email = clean_val(abuse_data.get("email") or rdap_info["abuse_email"], f"abuse@{domain}")
-    abuse_phone = clean_val(abuse_data.get("phone") or rdap_info["abuse_phone"], calling_code)
-    abuse_address = clean_val(abuse_data.get("address") or rdap_info["abuse_address"], f"{city}, {country}")
+    abuse_email = clean_val(abuse_data.get("email") or rdap_info["abuse_email"], f"abuse@{base['domain']}")
+    abuse_phone = clean_val(abuse_data.get("phone") or rdap_info["abuse_phone"], base["calling_code"])
+    abuse_address = clean_val(abuse_data.get("address") or rdap_info["abuse_address"], f"{base['city']}, {base['country']}")
     abuse_net = clean_val(
         f"{rdap_info['start']} - {rdap_info['end']}" if rdap_info["start"] and rdap_info["end"] else None,
-        route_block,
+        base["route_block"],
     )
 
-    asn_digits = str(asn_num).replace("AS", "").strip()
-    country_display = f"{country} ({country_code})"
-    asn_display = f"AS{asn_digits} {asn_org}" if asn_digits.isdigit() else f"{clean_val(asn_num, 'AS0')} {asn_org}"
-    tz_display = f"{timezone} ({utc_offset})"
-    calling_display = calling_code if calling_code.startswith("+") else f"+{calling_code}"
-    ports_display = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "80, 443 (Standard Web)"
+    asn_digits = base["asn_digits"]
+    country_display = f"{base['country']} ({base['country_code']})"
+    asn_display = f"AS{asn_digits} {asn_org}" if asn_digits.isdigit() else f"{clean_val(base['asn_num'], 'AS0')} {asn_org}"
+    tz_display = f"{base['timezone']} ({base['utc_offset']})"
+    calling_display = base["calling_code"] if base["calling_code"].startswith("+") else f"+{base['calling_code']}"
+    ports_display = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
     cves_display = f"{len(vulns)} CVEs ({clean_val(', '.join(vulns[:4]), 'None')}...)" if len(vulns) > 4 else (clean_val(", ".join(vulns), "0 Known CVEs"))
     upstreams_display = " -> ".join(upstreams) if upstreams else f"AS{asn_digits} Tier-1 Transit"
 
@@ -602,27 +683,28 @@ async def build_normal_report(ip: str) -> str:
         f"🏢 ISP: {isp}\n"
         f"⚠️ Status: {status_badge}\n"
         "━━━━━━━━━━━━━━━━━━━\n\n"
-        "📍 LOCATION MAPPING\n"
+        "📍 LOCATION & MAP\n"
         f"• Country: {country_display}\n"
-        f"• City: {city}\n"
-        f"• Region: {region}\n"
-        f"• Continent: {continent}\n"
-        f"• Postal Code: {postal}\n"
-        f"• GPS: `{lat}, {lon}`\n\n"
+        f"• City: {base['city']}\n"
+        f"• Region: {base['region']}\n"
+        f"• Continent: {base['continent']}\n"
+        f"• Postal Code: {base['postal']}\n"
+        f"• GPS: `{base['lat']}, {base['lon']}`\n"
+        f"• Map: [Google Maps]({base['map_url']})\n\n"
         "📡 NETWORK & BGP / ASN\n"
         f"• ASN: {asn_display}\n"
         f"• Organization: {asn_org}\n"
-        f"• Route Block: `{route_block}`\n"
-        f"• Prefix / Mask: `{mask_str}`\n"
-        f"• Block Capacity: {block_size_str}\n"
+        f"• Route Block: `{base['route_block']}`\n"
+        f"• Prefix / Mask: `{base['mask_str']}`\n"
+        f"• Block Capacity: {base['block_size_str']}\n"
         f"• Reverse DNS: `{clean_val(ptr, 'ptr.local')}`\n"
-        f"• Domain: {domain}\n"
-        f"• Type / RIR: {net_type} | {rir}\n"
+        f"• Domain: {base['domain']}\n"
+        f"• Type / RIR: {net_type} | {base['rir']}\n"
         f"• BGP Upstreams: {upstreams_display}\n\n"
         "⚙️ SYSTEM & TECHNICAL\n"
         f"• IP Version: {ip_ver} ({ip_class})\n"
         f"• Time Zone: {tz_display}\n"
-        f"• Currency: {currency}\n"
+        f"• Currency: {base['currency']}\n"
         f"• Calling Code: {calling_display}\n"
         f"• Anycast: {'Yes' if is_anycast else 'No'}\n"
         f"• Satellite: {'Yes' if is_satellite else 'No'}\n"
@@ -757,7 +839,23 @@ async def build_darkweb_report(ip: str) -> str:
         )
 
     async with httpx.AsyncClient(timeout=12) as client:
-        is_tor, otx, gn, urlhaus, bl_hits, shodan, spamhaus_net = await asyncio.gather(
+        (
+            is_tor,
+            otx,
+            gn,
+            urlhaus,
+            bl_hits,
+            shodan,
+            spamhaus_net,
+            ipwho,
+            ipapi,
+            ipapi_com,
+            ipinfo,
+            bgp,
+            rdap,
+            ptr,
+            probed_ports,
+        ) = await asyncio.gather(
             check_tor_exit_node(client, ip),
             fetch_alienvault_otx(client, ip),
             fetch_greynoise(client, ip),
@@ -765,7 +863,18 @@ async def build_darkweb_report(ip: str) -> str:
             fetch_blocklist_de(client, ip),
             fetch_shodan_internetdb(client, ip),
             check_spamhaus_drop(client, ip),
+            fetch_ipwho(client, ip),
+            fetch_ipapi_is(client, ip),
+            fetch_ip_api_com(client, ip),
+            fetch_ipinfo_lite(client, ip),
+            fetch_bgpview(client, ip),
+            fetch_rdap(client, ip),
+            reverse_dns(ip),
+            quick_port_probe(ip),
         )
+
+    rdap_info = parse_rdap_deep(rdap)
+    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
 
     pulses = (otx.get("pulse_info") or {}).get("pulses") or []
     otx_count = int((otx.get("pulse_info") or {}).get("count") or len(pulses))
@@ -781,8 +890,9 @@ async def build_darkweb_report(ip: str) -> str:
     malware_status = f"🔴 {url_count} Malicious / C2 URLs" if url_count > 0 else "🟢 Clean (0 Payloads)"
     spamhaus_status = f"🔴 Listed in DROP ({spamhaus_net})" if spamhaus_net else "🟢 Not in DROP List"
 
-    ports = ", ".join(str(p) for p in (shodan.get("ports") or [])) or "None Detected"
-    vulns = ", ".join(shodan.get("vulns") or []) or "None"
+    open_ports = list(dict.fromkeys((shodan.get("ports") or []) + probed_ports))
+    ports = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
+    vulns = ", ".join(shodan.get("vulns") or []) or "0 Known CVEs"
     tags = ", ".join(shodan.get("tags") or []) or "None"
 
     risk_score = 0
@@ -805,12 +915,20 @@ async def build_darkweb_report(ip: str) -> str:
     else:
         threat_badge = f"🟢 Clean / Low Risk ({risk_score}%)"
 
+    asn_label = f"AS{base['asn_digits']} {base['asn_org']}" if base["asn_digits"].isdigit() else base["asn_org"]
+
     return (
         "DARK WEB INTEL HIDDEN MASK 🌑\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 IP: `{ip}`\n"
+        f"🏢 ISP: {base['isp']}\n"
         f"⚠️ Threat Level: {threat_badge}\n"
         "━━━━━━━━━━━━━━━━━━━\n\n"
+        "📍 LOCATION & MAP\n"
+        f"• Location: {base['city']}, {base['region']}, {base['country']} ({base['country_code']})\n"
+        f"• GPS: `{base['lat']}, {base['lon']}`\n"
+        f"• Map: [Google Maps]({base['map_url']})\n"
+        f"• ASN: {asn_label}\n\n"
         "🧅 TOR & ANONYMITY\n"
         f"• Tor Exit Node: {'🔴 Active Tor Exit Relay' if is_tor else '🟢 Not a Tor Exit Node'}\n"
         f"• Spamhaus DROP: {spamhaus_status}\n"
@@ -824,7 +942,7 @@ async def build_darkweb_report(ip: str) -> str:
         f"• Brute-Force Attacks: `{bl_hits}` hits\n\n"
         "🛡️ EXPOSURE & TAGS\n"
         f"• Open Ports: `{ports}`\n"
-        f"• Known CVEs: `{clean_val(vulns, 'None')}`\n"
+        f"• Known CVEs: `{clean_val(vulns, '0 Known CVEs')}`\n"
         f"• Threat Tags: `{clean_val(tags, 'None')}`\n\n"
         "📌 THREAT PULSES\n"
         f"{pulse_text}\n"
@@ -972,7 +1090,23 @@ async def build_deepweb_report(ip: str) -> str:
         )
 
     async with httpx.AsyncClient(timeout=14) as client:
-        ptr, wayback_urls, reverse_hosts, crt_names, threatfox_hits, feodo_c2, cc_urls, shodan = await asyncio.gather(
+        (
+            ptr,
+            wayback_urls,
+            reverse_hosts,
+            crt_names,
+            threatfox_hits,
+            feodo_c2,
+            cc_urls,
+            shodan,
+            ipwho,
+            ipapi,
+            ipapi_com,
+            ipinfo,
+            bgp,
+            rdap,
+            probed_ports,
+        ) = await asyncio.gather(
             reverse_dns(ip),
             fetch_wayback_snapshots(client, ip),
             fetch_hackertarget_reverse_ip(client, ip),
@@ -981,7 +1115,17 @@ async def build_deepweb_report(ip: str) -> str:
             check_feodo_c2(client, ip),
             fetch_commoncrawl_records(client, ip),
             fetch_shodan_internetdb(client, ip),
+            fetch_ipwho(client, ip),
+            fetch_ipapi_is(client, ip),
+            fetch_ip_api_com(client, ip),
+            fetch_ipinfo_lite(client, ip),
+            fetch_bgpview(client, ip),
+            fetch_rdap(client, ip),
+            quick_port_probe(ip),
         )
+
+    rdap_info = parse_rdap_deep(rdap)
+    base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
 
     all_hosts = list(dict.fromkeys(
         ([clean_val(ptr, "")] if "unassigned" not in ptr and "dynamic" not in ptr else [])
@@ -989,7 +1133,7 @@ async def build_deepweb_report(ip: str) -> str:
         + crt_names
         + (shodan.get("hostnames") or [])
     ))
-    hosts_text = "\n".join(f"• {h}" for h in all_hosts[:6]) if all_hosts else "• No linked hostnames or certs indexed"
+    hosts_text = "\n".join(f"• {h}" for h in all_hosts[:6]) if all_hosts else f"• PTR: {clean_val(ptr, 'ptr.local')} (No vhosts indexed)"
     wayback_text = "\n".join(f"• {u}" for u in wayback_urls[:4]) if wayback_urls else "• No archived snapshots indexed"
     cc_text = "\n".join(f"• {u}" for u in cc_urls[:4]) if cc_urls else "• No CommonCrawl records indexed"
 
@@ -998,16 +1142,17 @@ async def build_deepweb_report(ip: str) -> str:
         ioc_items.insert(0, f"Feodo Tracker C2: {feodo_c2}")
     ioc_text = "\n".join(f"• {i}" for i in ioc_items[:4]) if ioc_items else "• 0 Active Botnet C2 / ThreatFox IOCs"
 
-    ports = ", ".join(str(p) for p in (shodan.get("ports") or [])) or "None Detected"
+    open_ports = list(dict.fromkeys((shodan.get("ports") or []) + probed_ports))
+    ports = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
     cpes = ", ".join(str(c) for c in (shodan.get("cpes") or [])[:4]) or "None"
-    vulns = ", ".join(str(v) for v in (shodan.get("vulns") or [])[:5]) or "None"
+    vulns = ", ".join(str(v) for v in (shodan.get("vulns") or [])[:5]) or "0 Known CVEs"
 
     deep_score = 0
     if feodo_c2:
         deep_score += 65
     if threatfox_hits:
         deep_score += 50
-    if vulns != "None":
+    if vulns != "0 Known CVEs":
         deep_score += 25
     if len(all_hosts) >= 3:
         deep_score += 10
@@ -1015,17 +1160,25 @@ async def build_deepweb_report(ip: str) -> str:
 
     if deep_score >= 50 or feodo_c2 or threatfox_hits:
         deep_badge = f"🔴 High Exposure ({deep_score}%)"
-    elif deep_score >= 20 or vulns != "None":
+    elif deep_score >= 20 or vulns != "0 Known CVEs":
         deep_badge = f"🟡 Moderate Exposure ({deep_score}%)"
     else:
         deep_badge = f"🟢 Low / Indexed ({deep_score}%)"
+
+    asn_label = f"AS{base['asn_digits']} {base['asn_org']}" if base["asn_digits"].isdigit() else base["asn_org"]
 
     return (
         "DEEP WEB INTEL HIDDEN MASK 🕳️\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 IP: `{ip}`\n"
+        f"🏢 ISP: {base['isp']}\n"
         f"🔎 Deep Exposure: {deep_badge}\n"
         "━━━━━━━━━━━━━━━━━━━\n\n"
+        "📍 LOCATION & MAP\n"
+        f"• Location: {base['city']}, {base['region']}, {base['country']} ({base['country_code']})\n"
+        f"• GPS: `{base['lat']}, {base['lon']}`\n"
+        f"• Map: [Google Maps]({base['map_url']})\n"
+        f"• ASN: {asn_label}\n\n"
         "🕸️ ASSOCIATED HOSTS & CERTS\n"
         f"{hosts_text}\n\n"
         "📦 WAYBACK & ARCHIVE SNAPSHOTS\n"
@@ -1036,7 +1189,7 @@ async def build_deepweb_report(ip: str) -> str:
         f"{ioc_text}\n"
         f"• Open Ports: `{ports}`\n"
         f"• Detected CPEs: `{clean_val(cpes, 'None')}`\n"
-        f"• Known CVEs: `{clean_val(vulns, 'None')}`\n"
+        f"• Known CVEs: `{clean_val(vulns, '0 Known CVEs')}`\n"
         "━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -1064,7 +1217,7 @@ async def handle_ip_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await update.message.reply_text(
         f"🎯 IP: `{ip}`\nSearch mode select korun:",
         parse_mode="Markdown",
-        reply_markup=search_mode_keyboard(ip),
+        reply_markup=search_mode_keyboard(ip, include_check_again=False),
     )
 
 
@@ -1080,18 +1233,25 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not ip:
         return
 
+    if action == "again":
+        action = LAST_MODE_BY_IP.get(ip, "normal")
+    else:
+        LAST_MODE_BY_IP[ip] = action
+
+    kb_after = search_mode_keyboard(ip, include_check_again=True)
+
     if action == "normal":
-        await safe_edit_text(query.message, f"🔍 Running Normal Search for `{ip}`...", reply_markup=search_mode_keyboard(ip))
+        await safe_edit_text(query.message, f"🔍 Running Normal Search for `{ip}`...", reply_markup=kb_after)
         report = await build_normal_report(ip)
-        await safe_edit_text(query.message, report, reply_markup=search_mode_keyboard(ip))
+        await safe_edit_text(query.message, report, reply_markup=kb_after)
     elif action == "darkweb":
-        await safe_edit_text(query.message, f"🌑 Running Dark Web Search for `{ip}`...", reply_markup=search_mode_keyboard(ip))
+        await safe_edit_text(query.message, f"🌑 Running Dark Web Search for `{ip}`...", reply_markup=kb_after)
         report = await build_darkweb_report(ip)
-        await safe_edit_text(query.message, report, reply_markup=search_mode_keyboard(ip))
+        await safe_edit_text(query.message, report, reply_markup=kb_after)
     elif action == "deepweb":
-        await safe_edit_text(query.message, f"🕳️ Running Deep Web Search for `{ip}`...", reply_markup=search_mode_keyboard(ip))
+        await safe_edit_text(query.message, f"🕳️ Running Deep Web Search for `{ip}`...", reply_markup=kb_after)
         report = await build_deepweb_report(ip)
-        await safe_edit_text(query.message, report, reply_markup=search_mode_keyboard(ip))
+        await safe_edit_text(query.message, report, reply_markup=kb_after)
 
 
 def start_health_server() -> None:
