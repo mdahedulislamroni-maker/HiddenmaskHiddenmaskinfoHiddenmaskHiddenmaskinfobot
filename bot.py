@@ -535,7 +535,7 @@ def start_health_server() -> None:
 
 def main() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "9132962885:AAGiZq0W055KCN0E-61-KNVFHgrbIwyPIw4":
-        raise RuntimeError("6217804418")
+        raise RuntimeError("9132962885:AAGiZq0W055KCN0E-61-KNVFHgrbIwyPIw4!")
 
     start_health_server()
     loop = asyncio.new_event_loop()
