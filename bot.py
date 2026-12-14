@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 IPAPI_KEY = os.getenv("IPAPI_KEY", "")          # Optional: https://ipapi.is
@@ -20,11 +21,23 @@ IPV4_REGEX = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
 IPV6_REGEX = re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b|\b(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}\b")
 
 
+def get_allowed_chat_id() -> int | None:
+    if ALLOWED_CHAT_ID is None or str(ALLOWED_CHAT_ID).strip() in ("", "0"):
+        return None
+    try:
+        return int(str(ALLOWED_CHAT_ID).strip())
+    except ValueError:
+        return None
+
+
+ALLOWED_ID_INT = get_allowed_chat_id()
+
+
 def is_authorized(update: Update) -> bool:
-    if ALLOWED_CHAT_ID == 0:
+    if ALLOWED_ID_INT is None:
         return True
     chat = update.effective_chat
-    return bool(chat and chat.id == ALLOWED_CHAT_ID)
+    return bool(chat and chat.id == ALLOWED_ID_INT)
 
 
 def extract_ip_only(text: str) -> str | None:
@@ -99,12 +112,36 @@ def flag_icon(val: bool | None) -> str:
 def esc(val: Any) -> str:
     if val is None or val == "":
         return "N/A"
-    return str(val).replace("`", "'").replace("*", "").replace("_", "\\_")
+    s = str(val)
+    for ch in ("`", "*", "_", "["):
+        s = s.replace(ch, "")
+    return s
+
+
+def strip_md(text: str) -> str:
+    return text.replace("`", "").replace("*", "")
+
+
+async def safe_edit_text(msg: Any, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+    trimmed = text[:4090]
+    try:
+        await msg.edit_text(
+            trimmed,
+            parse_mode="Markdown",
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except BadRequest:
+        await msg.edit_text(
+            strip_md(trimmed),
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
 
 
 async def fetch_ipwho(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
-        r = await client.get(f"https://ipwho.is/{ip}", timeout=10)
+        r = await client.get(f"https://ipwho.is/{ip}")
         if r.status_code == 200:
             data = r.json()
             if data.get("success") is not False:
@@ -117,7 +154,7 @@ async def fetch_ipwho(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
 async def fetch_ipapi_is(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     url = f"https://api.ipapi.is/?q={ip}" + (f"&key={IPAPI_KEY}" if IPAPI_KEY else "")
     try:
-        r = await client.get(url, timeout=10)
+        r = await client.get(url)
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -127,7 +164,7 @@ async def fetch_ipapi_is(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
 
 async def fetch_bgpview(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
-        r = await client.get(f"https://api.bgpview.io/ip/{ip}", timeout=10)
+        r = await client.get(f"https://api.bgpview.io/ip/{ip}")
         if r.status_code == 200:
             return r.json().get("data") or {}
     except Exception:
@@ -140,7 +177,7 @@ async def fetch_asn_upstreams(client: httpx.AsyncClient, asn: int | str) -> list
     if not asn_digits.isdigit():
         return []
     try:
-        r = await client.get(f"https://api.bgpview.io/asn/{asn_digits}/upstreams", timeout=10)
+        r = await client.get(f"https://api.bgpview.io/asn/{asn_digits}/upstreams")
         if r.status_code == 200:
             ups = (r.json().get("data") or {}).get("ipv4_upstreams") or []
             result = []
@@ -148,7 +185,7 @@ async def fetch_asn_upstreams(client: httpx.AsyncClient, asn: int | str) -> list
                 u_asn = u.get("asn")
                 u_name = u.get("name") or u.get("description") or ""
                 if u_asn:
-                    result.append(f"AS{u_asn} ({u_name})" if u_name else f"AS{u_asn}")
+                    result.append(f"AS{u_asn} ({esc(u_name)})" if u_name else f"AS{u_asn}")
             return result
     except Exception:
         pass
@@ -157,7 +194,7 @@ async def fetch_asn_upstreams(client: httpx.AsyncClient, asn: int | str) -> list
 
 async def fetch_shodan_internetdb(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
-        r = await client.get(f"https://internetdb.shodan.io/{ip}", timeout=8)
+        r = await client.get(f"https://internetdb.shodan.io/{ip}")
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -173,7 +210,6 @@ async def fetch_abuseipdb(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
             "https://api.abuseipdb.com/api/v2/check",
             params={"ipAddress": ip, "maxAgeInDays": "90"},
             headers={"Key": ABUSEIPDB_KEY, "Accept": "application/json"},
-            timeout=10,
         )
         if r.status_code == 200:
             return r.json().get("data") or {}
@@ -184,7 +220,7 @@ async def fetch_abuseipdb(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
 
 async def fetch_rdap(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
-        r = await client.get(f"https://rdap.org/ip/{ip}", timeout=12, follow_redirects=True)
+        r = await client.get(f"https://rdap.org/ip/{ip}", follow_redirects=True)
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -267,7 +303,7 @@ async def build_deep_ip_report(ip: str) -> tuple[str, InlineKeyboardMarkup | Non
         )
         return text, None
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=12) as client:
         ipwho, ipapi, bgp, shodan, abuse_db, rdap, ptr = await asyncio.gather(
             fetch_ipwho(client, ip),
             fetch_ipapi_is(client, ip),
@@ -349,9 +385,9 @@ async def build_deep_ip_report(ip: str) -> tuple[str, InlineKeyboardMarkup | Non
 
     country_display = f"{esc(country)} ({esc(country_code)})" if country_code else esc(country)
     asn_display = f"AS{asn_num} {esc(asn_org)}" if str(asn_num).isdigit() else f"{esc(asn_num)} {esc(asn_org)}"
-    tz_display = f"{esc(timezone)} ({utc_offset})" if utc_offset else esc(timezone)
+    tz_display = f"{esc(timezone)} ({esc(utc_offset)})" if utc_offset else esc(timezone)
     ports_display = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "None Detected"
-    cves_display = f"{len(vulns)} CVEs ({', '.join(vulns[:4])}...)" if len(vulns) > 4 else (", ".join(vulns) if vulns else "None")
+    cves_display = f"{len(vulns)} CVEs ({esc(', '.join(vulns[:4]))}...)" if len(vulns) > 4 else (esc(", ".join(vulns)) if vulns else "None")
     upstreams_display = " -> ".join(upstreams) if upstreams else "N/A"
 
     report = (
@@ -377,7 +413,7 @@ async def build_deep_ip_report(ip: str) -> tuple[str, InlineKeyboardMarkup | Non
         f"• Reverse DNS: `{esc(ptr)}`\n"
         f"• Domain: {esc(domain)}\n"
         f"• Type / RIR: {esc(net_type)} | {esc(rir)}\n"
-        f"• BGP Upstreams: {esc(upstreams_display)}\n\n"
+        f"• BGP Upstreams: {upstreams_display}\n\n"
         "⚙️ SYSTEM & TECHNICAL\n"
         f"• IP Version: {ip_ver} ({ip_class})\n"
         f"• Time Zone: {tz_display}\n"
@@ -426,7 +462,7 @@ async def build_deep_ip_report(ip: str) -> tuple[str, InlineKeyboardMarkup | Non
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
+    if not is_authorized(update) or not update.message:
         return
     await update.message.reply_text(
         "🌐 *IP Intelligence Bot Ready*\n\nKhali IP pathan (example: `103.181.72.7`).",
@@ -440,12 +476,12 @@ async def handle_ip_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     ip = extract_ip_only(update.message.text)
     if not ip:
-        await update.message.reply_text("🎯 Khali ekta valid **IP** pathan.", parse_mode="Markdown")
+        await update.message.reply_text("🎯 Khali ekta valid *IP* pathan.", parse_mode="Markdown")
         return
 
     status_msg = await update.message.reply_text(f"🔍 Deep scanning `{ip}`...", parse_mode="Markdown")
     report, keyboard = await build_deep_ip_report(ip)
-    await status_msg.edit_text(report, parse_mode="Markdown", reply_markup=keyboard, disable_web_page_preview=True)
+    await safe_edit_text(status_msg, report, reply_markup=keyboard)
 
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -459,9 +495,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     action, _, ip = query.data.partition(":")
     if action == "rescan":
         report, keyboard = await build_deep_ip_report(ip)
-        await query.edit_message_text(report, parse_mode="Markdown", reply_markup=keyboard, disable_web_page_preview=True)
+        await safe_edit_text(query.message, report, reply_markup=keyboard)
     elif action == "shodan":
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             data = await fetch_shodan_internetdb(client, ip)
         if not data:
             await query.message.reply_text(f"🛡️ `{ip}` er jonno kono open ports ba CVEs pawa jayni.", parse_mode="Markdown")
@@ -498,10 +534,12 @@ def start_health_server() -> None:
 
 
 def main() -> None:
-    if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+    if not BOT_TOKEN or BOT_TOKEN == "9132962885:AAGiZq0W055KCN0E-61-KNVFHgrbIwyPIw4":
         raise RuntimeError("Line 1-e BOT_TOKEN bosan!")
 
     start_health_server()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CallbackQueryHandler(button_callback))
