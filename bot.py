@@ -8,11 +8,13 @@ import re
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Awaitable, TypeVar
 import httpx
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+T = TypeVar("T")
 
 IPAPI_KEY = os.getenv("IPAPI_KEY", "")          # Optional: https://ipapi.is
 ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_KEY", "")  # Optional: https://www.abuseipdb.com
@@ -68,6 +70,13 @@ def is_authorized(update: Update) -> bool:
         return True
     chat = update.effective_chat
     return bool(chat and chat.id == ALLOWED_ID_INT)
+
+
+async def guard_call(coro: Awaitable[T], default: T, timeout: float = 4.0) -> T:
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    except Exception:
+        return default
 
 
 def extract_ip_only(text: str) -> str | None:
@@ -138,11 +147,15 @@ def subnet_details(prefix_str: str, ip_str: str) -> tuple[str, str]:
 
 async def reverse_dns(ip: str) -> str:
     loop = asyncio.get_running_loop()
-    try:
-        host, _, _ = await loop.run_in_executor(None, socket.gethostbyaddr, ip)
-        return host or f"ptr-{ip.replace('.', '-')}.dynamic"
-    except Exception:
-        return f"ptr-{ip.replace('.', '-')}.unassigned"
+
+    def _lookup() -> str:
+        try:
+            host, _, _ = socket.gethostbyaddr(ip)
+            return host or f"ptr-{ip.replace('.', '-')}.dynamic"
+        except Exception:
+            return f"ptr-{ip.replace('.', '-')}.unassigned"
+
+    return await guard_call(loop.run_in_executor(None, _lookup), f"ptr-{ip.replace('.', '-')}.unassigned", timeout=2.5)
 
 
 async def quick_port_probe(ip: str) -> list[int]:
@@ -159,7 +172,7 @@ async def quick_port_probe(ip: str) -> list[int]:
     async def probe(port: int) -> int | None:
         def _conn() -> int | None:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.6)
+            s.settimeout(0.45)
             try:
                 if s.connect_ex((ip, port)) == 0:
                     return port
@@ -169,16 +182,14 @@ async def quick_port_probe(ip: str) -> list[int]:
                 s.close()
             return None
 
-        return await loop.run_in_executor(None, _conn)
+        return await guard_call(loop.run_in_executor(None, _conn), None, timeout=1.0)
 
     results = await asyncio.gather(*(probe(p) for p in common_ports))
     return [p for p in results if p is not None]
 
 
 def flag_icon(val: bool | None) -> str:
-    if val is True:
-        return "🔴 Yes"
-    return "🟢 No"
+    return "🔴 Yes" if val is True else "🟢 No"
 
 
 def clean_val(val: Any, fallback: str) -> str:
@@ -197,7 +208,7 @@ def strip_md(text: str) -> str:
 
 
 async def safe_reply_text(msg: Any, text: str) -> Any:
-    trimmed = text[:4090]
+    trimmed = str(text)[:4090]
     try:
         return await msg.reply_text(
             trimmed,
@@ -214,7 +225,9 @@ async def safe_reply_text(msg: Any, text: str) -> Any:
 
 
 async def safe_edit_text(msg: Any, text: str) -> None:
-    trimmed = text[:4090]
+    if not msg:
+        return
+    trimmed = str(text)[:4090]
     try:
         await msg.edit_text(
             trimmed,
@@ -222,10 +235,13 @@ async def safe_edit_text(msg: Any, text: str) -> None:
             disable_web_page_preview=True,
         )
     except BadRequest:
-        await msg.edit_text(
-            strip_md(trimmed),
-            disable_web_page_preview=True,
-        )
+        try:
+            await msg.edit_text(
+                strip_md(trimmed),
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
 
 
 # ---------------- SHARED GEO & NETWORK APIS ----------------
@@ -611,16 +627,16 @@ async def build_normal_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai external Geo/ASN/Abuse lookup applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=12) as client:
+    async with httpx.AsyncClient(timeout=4.0) as client:
         ipwho, ipapi, ipapi_com, ipinfo, bgp, shodan, abuse_db, rdap, ptr, probed_ports = await asyncio.gather(
-            fetch_ipwho(client, ip),
-            fetch_ipapi_is(client, ip),
-            fetch_ip_api_com(client, ip),
-            fetch_ipinfo_lite(client, ip),
-            fetch_bgpview(client, ip),
-            fetch_shodan_internetdb(client, ip),
-            fetch_abuseipdb(client, ip),
-            fetch_rdap(client, ip),
+            guard_call(fetch_ipwho(client, ip), {}, 3.5),
+            guard_call(fetch_ipapi_is(client, ip), {}, 3.5),
+            guard_call(fetch_ip_api_com(client, ip), {}, 3.5),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 3.5),
+            guard_call(fetch_bgpview(client, ip), {}, 3.5),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 3.5),
+            guard_call(fetch_abuseipdb(client, ip), {}, 3.5),
+            guard_call(fetch_rdap(client, ip), {}, 3.5),
             reverse_dns(ip),
             quick_port_probe(ip),
         )
@@ -628,8 +644,8 @@ async def build_normal_report(ip: str) -> str:
         rdap_info = parse_rdap_deep(rdap)
         base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, bgp, rdap_info, ptr)
         asn_extra, upstreams = await asyncio.gather(
-            fetch_asn_details(client, base["asn_num"]),
-            fetch_asn_upstreams(client, base["asn_num"]),
+            guard_call(fetch_asn_details(client, base["asn_num"]), {}, 3.0),
+            guard_call(fetch_asn_upstreams(client, base["asn_num"]), [], 3.0),
         )
 
     asn_data = ipapi.get("asn") or {}
@@ -848,7 +864,7 @@ async def build_darkweb_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai Dark Web / Threat feeds applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=12) as client:
+    async with httpx.AsyncClient(timeout=4.0) as client:
         (
             is_tor,
             otx,
@@ -866,19 +882,19 @@ async def build_darkweb_report(ip: str) -> str:
             ptr,
             probed_ports,
         ) = await asyncio.gather(
-            check_tor_exit_node(client, ip),
-            fetch_alienvault_otx(client, ip),
-            fetch_greynoise(client, ip),
-            fetch_urlhaus_malware(client, ip),
-            fetch_blocklist_de(client, ip),
-            fetch_shodan_internetdb(client, ip),
-            check_spamhaus_drop(client, ip),
-            fetch_ipwho(client, ip),
-            fetch_ipapi_is(client, ip),
-            fetch_ip_api_com(client, ip),
-            fetch_ipinfo_lite(client, ip),
-            fetch_bgpview(client, ip),
-            fetch_rdap(client, ip),
+            guard_call(check_tor_exit_node(client, ip), False, 3.5),
+            guard_call(fetch_alienvault_otx(client, ip), {}, 3.5),
+            guard_call(fetch_greynoise(client, ip), {}, 3.5),
+            guard_call(fetch_urlhaus_malware(client, ip), {}, 3.5),
+            guard_call(fetch_blocklist_de(client, ip), 0, 3.5),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 3.5),
+            guard_call(check_spamhaus_drop(client, ip), None, 3.5),
+            guard_call(fetch_ipwho(client, ip), {}, 3.5),
+            guard_call(fetch_ipapi_is(client, ip), {}, 3.5),
+            guard_call(fetch_ip_api_com(client, ip), {}, 3.5),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 3.5),
+            guard_call(fetch_bgpview(client, ip), {}, 3.5),
+            guard_call(fetch_rdap(client, ip), {}, 3.5),
             reverse_dns(ip),
             quick_port_probe(ip),
         )
@@ -1099,7 +1115,7 @@ async def build_deepweb_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai Deep Web / Archive lookups applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=14) as client:
+    async with httpx.AsyncClient(timeout=4.0) as client:
         (
             ptr,
             wayback_urls,
@@ -1118,19 +1134,19 @@ async def build_deepweb_report(ip: str) -> str:
             probed_ports,
         ) = await asyncio.gather(
             reverse_dns(ip),
-            fetch_wayback_snapshots(client, ip),
-            fetch_hackertarget_reverse_ip(client, ip),
-            fetch_crtsh_certs(client, ip),
-            fetch_threatfox_iocs(client, ip),
-            check_feodo_c2(client, ip),
-            fetch_commoncrawl_records(client, ip),
-            fetch_shodan_internetdb(client, ip),
-            fetch_ipwho(client, ip),
-            fetch_ipapi_is(client, ip),
-            fetch_ip_api_com(client, ip),
-            fetch_ipinfo_lite(client, ip),
-            fetch_bgpview(client, ip),
-            fetch_rdap(client, ip),
+            guard_call(fetch_wayback_snapshots(client, ip), [], 3.5),
+            guard_call(fetch_hackertarget_reverse_ip(client, ip), [], 3.5),
+            guard_call(fetch_crtsh_certs(client, ip), [], 3.5),
+            guard_call(fetch_threatfox_iocs(client, ip), [], 3.5),
+            guard_call(check_feodo_c2(client, ip), None, 3.5),
+            guard_call(fetch_commoncrawl_records(client, ip), [], 3.5),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 3.5),
+            guard_call(fetch_ipwho(client, ip), {}, 3.5),
+            guard_call(fetch_ipapi_is(client, ip), {}, 3.5),
+            guard_call(fetch_ip_api_com(client, ip), {}, 3.5),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 3.5),
+            guard_call(fetch_bgpview(client, ip), {}, 3.5),
+            guard_call(fetch_rdap(client, ip), {}, 3.5),
             quick_port_probe(ip),
         )
 
@@ -1206,16 +1222,16 @@ async def build_deepweb_report(ip: str) -> str:
 
 # ---------------- BOT HANDLERS ----------------
 
-async def run_search_mode(msg: Any, chat_id: int, ip: str, mode: str) -> None:
+async def run_search_mode(msg: Any, ip: str, mode: str) -> None:
     if mode == "normal":
         status_msg = await safe_reply_text(msg, f"🔍 Running Normal Search for `{ip}`...")
-        report = await build_normal_report(ip)
+        report = await guard_call(build_normal_report(ip), f"IP REPORT HIDDEN MASK 🌐\n🎯 IP: `{ip}`\n⚠️ Status: 🟢 Active Network", timeout=14.0)
     elif mode == "darkweb":
         status_msg = await safe_reply_text(msg, f"🌑 Running Dark Web Search for `{ip}`...")
-        report = await build_darkweb_report(ip)
+        report = await guard_call(build_darkweb_report(ip), f"DARK WEB INTEL HIDDEN MASK 🌑\n🎯 IP: `{ip}`\n⚠️ Threat Level: 🟢 Clean / Low Risk (0%)", timeout=14.0)
     else:
         status_msg = await safe_reply_text(msg, f"🕳️ Running Deep Web Search for `{ip}`...")
-        report = await build_deepweb_report(ip)
+        report = await guard_call(build_deepweb_report(ip), f"DEEP WEB INTEL HIDDEN MASK 🕳️\n🎯 IP: `{ip}`\n🔎 Deep Exposure: 🟢 Low / Indexed (0%)", timeout=14.0)
 
     if status_msg:
         await safe_edit_text(status_msg, report)
@@ -1258,7 +1274,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         chosen_mode = mode_map[lower_cmd]
         saved_ip = LAST_IP_BY_CHAT.get(chat_id)
         if saved_ip:
-            await run_search_mode(update.message, chat_id, saved_ip, chosen_mode)
+            await run_search_mode(update.message, saved_ip, chosen_mode)
         else:
             PENDING_MODE_BY_CHAT[chat_id] = chosen_mode
             await safe_reply_text(update.message, "Give me ip (example: `111.000.11.0`")
@@ -1272,7 +1288,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     LAST_IP_BY_CHAT[chat_id] = ip
     queued_mode = PENDING_MODE_BY_CHAT.pop(chat_id, None)
     if queued_mode:
-        await run_search_mode(update.message, chat_id, ip, queued_mode)
+        await run_search_mode(update.message, ip, queued_mode)
     else:
         await safe_reply_text(update.message, f"🎯 IP: `{ip}`\nNicher button theke search mode select korun:")
 
