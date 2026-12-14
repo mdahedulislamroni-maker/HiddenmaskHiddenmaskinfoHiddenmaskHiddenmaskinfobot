@@ -10,9 +10,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.error import BadRequest
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 IPAPI_KEY = os.getenv("IPAPI_KEY", "")          # Optional: https://ipapi.is
 ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_KEY", "")  # Optional: https://www.abuseipdb.com
@@ -36,7 +36,19 @@ COUNTRY_META: dict[str, tuple[str, str, str, str]] = {
 TOR_EXIT_CACHE: set[str] = set()
 SPAMHAUS_DROP_CACHE: list[ipaddress.IPv4Network] = []
 FEODO_C2_CACHE: dict[str, str] = {}
-LAST_MODE_BY_IP: dict[str, str] = {}
+
+LAST_IP_BY_CHAT: dict[int, str] = {}
+PENDING_MODE_BY_CHAT: dict[int, str] = {}
+
+
+def bottom_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("Normal Search"), KeyboardButton("Dark Web Search")],
+            [KeyboardButton("Deep Web"), KeyboardButton("Check Again")],
+        ],
+        resize_keyboard=True,
+    )
 
 
 def get_allowed_chat_id() -> int | None:
@@ -184,38 +196,36 @@ def strip_md(text: str) -> str:
     return text.replace("`", "").replace("*", "")
 
 
-async def safe_edit_text(msg: Any, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+async def safe_reply_text(msg: Any, text: str) -> Any:
+    trimmed = text[:4090]
+    try:
+        return await msg.reply_text(
+            trimmed,
+            parse_mode="Markdown",
+            reply_markup=bottom_keyboard(),
+            disable_web_page_preview=True,
+        )
+    except BadRequest:
+        return await msg.reply_text(
+            strip_md(trimmed),
+            reply_markup=bottom_keyboard(),
+            disable_web_page_preview=True,
+        )
+
+
+async def safe_edit_text(msg: Any, text: str) -> None:
     trimmed = text[:4090]
     try:
         await msg.edit_text(
             trimmed,
             parse_mode="Markdown",
-            reply_markup=reply_markup,
             disable_web_page_preview=True,
         )
     except BadRequest:
         await msg.edit_text(
             strip_md(trimmed),
-            reply_markup=reply_markup,
             disable_web_page_preview=True,
         )
-
-
-def search_mode_keyboard(ip: str, include_check_again: bool = False) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton("Normal Search", callback_data=f"normal:{ip}"),
-            InlineKeyboardButton("Dark Web Search", callback_data=f"darkweb:{ip}"),
-        ],
-        [
-            InlineKeyboardButton("Deep Web", callback_data=f"deepweb:{ip}"),
-        ],
-    ]
-    if include_check_again:
-        rows.append([
-            InlineKeyboardButton("Check Again", callback_data=f"again:{ip}"),
-        ])
-    return InlineKeyboardMarkup(rows)
 
 
 # ---------------- SHARED GEO & NETWORK APIS ----------------
@@ -1196,62 +1206,75 @@ async def build_deepweb_report(ip: str) -> str:
 
 # ---------------- BOT HANDLERS ----------------
 
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update) or not update.message:
-        return
-    await update.message.reply_text(
-        "🌐 *Hidden Mask Ip Info Bot Ready*\n\nGive me ip (example: `111.000.11.0`",
-        parse_mode="Markdown",
-    )
-
-
-async def handle_ip_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update) or not update.message or not update.message.text:
-        return
-
-    ip = extract_ip_only(update.message.text)
-    if not ip:
-        await update.message.reply_text("🎯 Give me ip (example: `111.000.11.0`", parse_mode="Markdown")
-        return
-
-    await update.message.reply_text(
-        f"🎯 IP: `{ip}`\nSearch mode select korun:",
-        parse_mode="Markdown",
-        reply_markup=search_mode_keyboard(ip, include_check_again=False),
-    )
-
-
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        return
-    query = update.callback_query
-    if not query or not query.data:
-        return
-    await query.answer()
-
-    action, _, ip = query.data.partition(":")
-    if not ip:
-        return
-
-    if action == "again":
-        action = LAST_MODE_BY_IP.get(ip, "normal")
-    else:
-        LAST_MODE_BY_IP[ip] = action
-
-    kb_after = search_mode_keyboard(ip, include_check_again=True)
-
-    if action == "normal":
-        await safe_edit_text(query.message, f"🔍 Running Normal Search for `{ip}`...", reply_markup=kb_after)
+async def run_search_mode(msg: Any, chat_id: int, ip: str, mode: str) -> None:
+    if mode == "normal":
+        status_msg = await safe_reply_text(msg, f"🔍 Running Normal Search for `{ip}`...")
         report = await build_normal_report(ip)
-        await safe_edit_text(query.message, report, reply_markup=kb_after)
-    elif action == "darkweb":
-        await safe_edit_text(query.message, f"🌑 Running Dark Web Search for `{ip}`...", reply_markup=kb_after)
+    elif mode == "darkweb":
+        status_msg = await safe_reply_text(msg, f"🌑 Running Dark Web Search for `{ip}`...")
         report = await build_darkweb_report(ip)
-        await safe_edit_text(query.message, report, reply_markup=kb_after)
-    elif action == "deepweb":
-        await safe_edit_text(query.message, f"🕳️ Running Deep Web Search for `{ip}`...", reply_markup=kb_after)
+    else:
+        status_msg = await safe_reply_text(msg, f"🕳️ Running Deep Web Search for `{ip}`...")
         report = await build_deepweb_report(ip)
-        await safe_edit_text(query.message, report, reply_markup=kb_after)
+
+    if status_msg:
+        await safe_edit_text(status_msg, report)
+    else:
+        await safe_reply_text(msg, report)
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.message or not update.effective_chat:
+        return
+    PENDING_MODE_BY_CHAT.pop(update.effective_chat.id, None)
+    await update.message.reply_text(
+        "Hidden Mask Ip Info Bot Ready\n\nGive me ip (example: `111.000.11.0`",
+        parse_mode="Markdown",
+        reply_markup=bottom_keyboard(),
+    )
+
+
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.message or not update.message.text or not update.effective_chat:
+        return
+
+    chat_id = update.effective_chat.id
+    raw_text = update.message.text.strip()
+    lower_cmd = raw_text.lower()
+
+    if lower_cmd == "check again":
+        LAST_IP_BY_CHAT.pop(chat_id, None)
+        PENDING_MODE_BY_CHAT.pop(chat_id, None)
+        await safe_reply_text(update.message, "Give me ip (example: `111.000.11.0`")
+        return
+
+    mode_map = {
+        "normal search": "normal",
+        "dark web search": "darkweb",
+        "deep web": "deepweb",
+    }
+
+    if lower_cmd in mode_map:
+        chosen_mode = mode_map[lower_cmd]
+        saved_ip = LAST_IP_BY_CHAT.get(chat_id)
+        if saved_ip:
+            await run_search_mode(update.message, chat_id, saved_ip, chosen_mode)
+        else:
+            PENDING_MODE_BY_CHAT[chat_id] = chosen_mode
+            await safe_reply_text(update.message, "Give me ip (example: `111.000.11.0`")
+        return
+
+    ip = extract_ip_only(raw_text)
+    if not ip:
+        await safe_reply_text(update.message, "Give me ip (example: `111.000.11.0`")
+        return
+
+    LAST_IP_BY_CHAT[chat_id] = ip
+    queued_mode = PENDING_MODE_BY_CHAT.pop(chat_id, None)
+    if queued_mode:
+        await run_search_mode(update.message, chat_id, ip, queued_mode)
+    else:
+        await safe_reply_text(update.message, f"🎯 IP: `{ip}`\nNicher button theke search mode select korun:")
 
 
 def start_health_server() -> None:
@@ -1276,8 +1299,7 @@ def main() -> None:
     asyncio.set_event_loop(loop)
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CallbackQueryHandler(button_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ip_message))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
     print("IP Intelligence Bot running on Render...")
     app.run_polling(drop_pending_updates=True)
 
