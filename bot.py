@@ -68,7 +68,7 @@ def is_authorized(update: Update) -> bool:
     return bool(chat and chat.id == ALLOWED_ID_INT)
 
 
-async def guard_call(coro: Awaitable[T], default: T, timeout: float = 2.8) -> T:
+async def guard_call(coro: Awaitable[T], default: T, timeout: float = 2.0) -> T:
     try:
         return await asyncio.wait_for(coro, timeout=timeout)
     except Exception:
@@ -113,6 +113,20 @@ def classify_ip(ip_str: str) -> tuple[bool, str, str]:
     return False, ver, "Public Routable"
 
 
+def range_to_cidr(start_ip: str, end_ip: str) -> str | None:
+    try:
+        s = ipaddress.ip_address(start_ip.strip())
+        e = ipaddress.ip_address(end_ip.strip())
+        if s.version != e.version:
+            return None
+        nets = list(ipaddress.summarize_address_range(s, e))
+        if nets:
+            return str(nets[0])
+    except Exception:
+        pass
+    return None
+
+
 def subnet_details(prefix_str: str, ip_str: str) -> tuple[str, str]:
     try:
         net = ipaddress.ip_network(prefix_str, strict=False)
@@ -137,7 +151,7 @@ async def reverse_dns(ip: str) -> str:
         except Exception:
             return f"ptr-{ip.replace('.', '-')}.unassigned"
 
-    return await guard_call(loop.run_in_executor(None, _lookup), f"ptr-{ip.replace('.', '-')}.unassigned", timeout=1.5)
+    return await guard_call(loop.run_in_executor(None, _lookup), f"ptr-{ip.replace('.', '-')}.unassigned", timeout=1.2)
 
 
 async def quick_port_probe(ip: str) -> list[int]:
@@ -148,13 +162,13 @@ async def quick_port_probe(ip: str) -> list[int]:
     except ValueError:
         return []
 
-    common_ports = [80, 443, 53, 22, 8080]
+    common_ports = [80, 443, 53, 22, 21, 25, 110, 143, 3306, 8080, 8443]
     loop = asyncio.get_running_loop()
 
     async def probe(port: int) -> int | None:
         def _conn() -> int | None:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.35)
+            s.settimeout(0.25)
             try:
                 if s.connect_ex((ip, port)) == 0:
                     return port
@@ -164,7 +178,7 @@ async def quick_port_probe(ip: str) -> list[int]:
                 s.close()
             return None
 
-        return await guard_call(loop.run_in_executor(None, _conn), None, timeout=0.7)
+        return await guard_call(loop.run_in_executor(None, _conn), None, timeout=0.5)
 
     results = await asyncio.gather(*(probe(p) for p in common_ports))
     return [p for p in results if p is not None]
@@ -206,7 +220,7 @@ async def safe_reply_text(msg: Any, text: str) -> Any:
         )
 
 
-# ---------------- FAST SHARED GEO & NETWORK APIS ----------------
+# ---------------- SHARED GEO & NETWORK APIS ----------------
 
 async def fetch_ipwho(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
     try:
@@ -254,6 +268,76 @@ async def fetch_ipinfo_lite(client: httpx.AsyncClient, ip: str) -> dict[str, Any
     except Exception:
         pass
     return {}
+
+
+async def fetch_rdap(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
+    try:
+        r = await client.get(f"https://rdap.org/ip/{ip}", follow_redirects=True)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return {}
+
+
+def parse_rdap_deep(rdap: dict[str, Any], default_rir: str, default_domain: str, default_phone: str, default_addr: str, default_org: str) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "handle": clean_val(rdap.get("handle"), f"NET-{default_rir}-ALLOC"),
+        "name": clean_val(rdap.get("name"), default_org),
+        "start": str(rdap.get("startAddress") or "").strip(),
+        "end": str(rdap.get("endAddress") or "").strip(),
+        "rir": default_rir,
+        "abuse_name": default_org,
+        "abuse_email": f"abuse@{default_domain}",
+        "abuse_phone": default_phone,
+        "abuse_address": default_addr,
+    }
+
+    for link in rdap.get("links") or []:
+        href = str(link.get("href", "")).lower()
+        for rir_name in ["apnic", "arin", "ripe", "lacnic", "afrinic"]:
+            if rir_name in href:
+                info["rir"] = rir_name.upper()
+                break
+
+    def walk_entities(entities: list[dict[str, Any]]) -> None:
+        for ent in entities or []:
+            roles = ent.get("roles") or []
+            vcard = (ent.get("vcardArray") or [None, []])[1]
+            emails, phones, addresses, fns = [], [], [], []
+            for item in vcard:
+                if not isinstance(item, list) or len(item) < 4:
+                    continue
+                prop, val = item[0], item[3]
+                if prop == "fn" and isinstance(val, str) and val.strip():
+                    fns.append(val.strip())
+                elif prop == "email" and isinstance(val, str) and val.strip():
+                    emails.append(val.strip())
+                elif prop == "tel":
+                    if isinstance(val, str) and val.strip():
+                        phones.append(val.replace("tel:", "").strip())
+                    elif isinstance(val, dict) and val.get("uri"):
+                        phones.append(str(val["uri"]).replace("tel:", "").strip())
+                elif prop == "adr" and isinstance(val, list):
+                    parts = [str(p).strip() for p in val if isinstance(p, str) and p.strip()]
+                    if parts:
+                        addresses.append(", ".join(parts))
+
+            if any(r in roles for r in ["abuse", "administrative", "technical", "registrant"]):
+                if fns:
+                    info["abuse_name"] = clean_val(fns[0], info["abuse_name"])
+                if emails:
+                    info["abuse_email"] = clean_val(emails[0], info["abuse_email"])
+                if phones:
+                    info["abuse_phone"] = clean_val(phones[0], info["abuse_phone"])
+                if addresses:
+                    info["abuse_address"] = clean_val(addresses[0], info["abuse_address"])
+
+            if ent.get("entities"):
+                walk_entities(ent["entities"])
+
+    walk_entities(rdap.get("entities") or [])
+    return info
 
 
 async def fetch_shodan_internetdb(client: httpx.AsyncClient, ip: str) -> dict[str, Any]:
@@ -320,12 +404,16 @@ def extract_geo_and_net(
     default_cidr = f"{'.'.join(ip.split('.')[:2])}.0.0/16" if "." in ip else f"{ip}/64"
     route_block = clean_val(asn_data.get("route"), default_cidr)
     mask_str, block_size_str = subnet_details(route_block, ip)
-    domain = clean_val(
-        (ipapi.get("company") or {}).get("domain")
-        or conn_data.get("domain")
-        or (ptr.split(".", 1)[1] if "." in ptr else None),
-        f"net-{asn_digits or '0'}.org",
-    )
+
+    company_domain = clean_val((ipapi.get("company") or {}).get("domain") or conn_data.get("domain"), "")
+    if not company_domain and "." in ptr and "unassigned" not in ptr and "dynamic" not in ptr:
+        parts = ptr.split(".")
+        if len(parts) >= 2:
+            company_domain = ".".join(parts[-2:])
+    if not company_domain:
+        slug = re.sub(r"[^a-z0-9]+", "", asn_org.lower())[:16]
+        company_domain = f"{slug}.net" if slug else f"asn{asn_digits or '0'}.net"
+
     net_type = clean_val(asn_data.get("type"), "ISP").upper()
 
     loc_ipapi = ipapi.get("location") or {}
@@ -408,9 +496,9 @@ def extract_geo_and_net(
     )
     utc_offset = clean_val(tz_data.get("utc"), "+06:00" if timezone == "Asia/Dhaka" else "+00:00")
     currency = clean_val((ipwho.get("currency") or {}).get("code") or loc_ipapi.get("currency_code"), meta_curr)
-    calling_code = clean_val(ipwho.get("calling_code") or loc_ipapi.get("calling_code"), meta_call)
+    raw_call = clean_val(ipwho.get("calling_code") or loc_ipapi.get("calling_code"), meta_call)
+    calling_code = raw_call if raw_call.startswith("+") else f"+{raw_call}"
     map_url = f"https://www.google.com/maps?q={lat},{lon}"
-
     rir = "APNIC" if country_code in {"BD", "IN", "SG", "JP", "AU"} else "ARIN/RIPE"
 
     return {
@@ -421,7 +509,7 @@ def extract_geo_and_net(
         "route_block": route_block,
         "mask_str": mask_str,
         "block_size_str": block_size_str,
-        "domain": domain,
+        "domain": company_domain,
         "net_type": net_type,
         "rir": rir,
         "country_code": country_code,
@@ -454,23 +542,41 @@ async def build_normal_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai external Geo/ASN/Abuse lookup applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=2.6) as client:
-        ipwho, ipapi, ipapi_com, ipinfo, shodan, abuse_db, ptr, probed_ports = await asyncio.gather(
-            guard_call(fetch_ipwho(client, ip), {}, 2.4),
-            guard_call(fetch_ipapi_is(client, ip), {}, 2.4),
-            guard_call(fetch_ip_api_com(client, ip), {}, 2.4),
-            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.4),
-            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.4),
-            guard_call(fetch_abuseipdb(client, ip), {}, 2.4),
+    async with httpx.AsyncClient(timeout=2.2) as client:
+        ipwho, ipapi, ipapi_com, ipinfo, shodan, abuse_db, rdap, ptr, probed_ports = await asyncio.gather(
+            guard_call(fetch_ipwho(client, ip), {}, 2.0),
+            guard_call(fetch_ipapi_is(client, ip), {}, 2.0),
+            guard_call(fetch_ip_api_com(client, ip), {}, 2.0),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.0),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.0),
+            guard_call(fetch_abuseipdb(client, ip), {}, 2.0),
+            guard_call(fetch_rdap(client, ip), {}, 1.8),
             reverse_dns(ip),
             quick_port_probe(ip),
         )
 
     base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, ptr)
+    rdap_info = parse_rdap_deep(
+        rdap,
+        default_rir=base["rir"],
+        default_domain=base["domain"],
+        default_phone=base["calling_code"],
+        default_addr=f"{base['city']}, {base['region']}, {base['country']}",
+        default_org=base["asn_org"],
+    )
+
     asn_data = ipapi.get("asn") or {}
     isp = base["isp"]
     asn_org = base["asn_org"]
     net_type = clean_val(abuse_db.get("usageType"), base["net_type"]).upper()
+
+    cidr_from_range = (
+        range_to_cidr(rdap_info["start"], rdap_info["end"])
+        if rdap_info["start"] and rdap_info["end"]
+        else None
+    )
+    route_block = clean_val(asn_data.get("route") or cidr_from_range, base["route_block"])
+    mask_str, block_size_str = subnet_details(cidr_from_range or route_block, ip)
 
     is_anycast = bool(asn_data.get("anycast")) if "anycast" in asn_data else False
     is_satellite = any(k in isp.lower() for k in ["starlink", "satellite", "viasat", "hughesnet"])
@@ -503,16 +609,19 @@ async def build_normal_report(ip: str) -> str:
         status_badge = f"🟢 Safe Network ({abuse_score}% Abuse)"
 
     abuse_data = ipapi.get("abuse") or {}
-    abuse_name = clean_val(abuse_data.get("name") or asn_org, asn_org)
-    abuse_email = clean_val(abuse_data.get("email"), f"abuse@{base['domain']}")
-    abuse_phone = clean_val(abuse_data.get("phone"), base["calling_code"])
-    abuse_address = clean_val(abuse_data.get("address"), f"{base['city']}, {base['country']}")
+    abuse_name = clean_val(abuse_data.get("name") or rdap_info["abuse_name"], asn_org)
+    abuse_email = clean_val(abuse_data.get("email") or rdap_info["abuse_email"], f"abuse@{base['domain']}")
+    abuse_phone = clean_val(abuse_data.get("phone") or rdap_info["abuse_phone"], base["calling_code"])
+    abuse_address = clean_val(abuse_data.get("address") or rdap_info["abuse_address"], f"{base['city']}, {base['country']}")
+    abuse_net = clean_val(
+        f"{rdap_info['start']} - {rdap_info['end']}" if rdap_info["start"] and rdap_info["end"] else None,
+        route_block,
+    )
 
     asn_digits = base["asn_digits"]
     country_display = f"{base['country']} ({base['country_code']})"
     asn_display = f"AS{asn_digits} {asn_org}" if asn_digits.isdigit() else f"{clean_val(base['asn_num'], 'AS0')} {asn_org}"
     tz_display = f"{base['timezone']} ({base['utc_offset']})"
-    calling_display = base["calling_code"] if base["calling_code"].startswith("+") else f"+{base['calling_code']}"
     ports_display = ", ".join(str(p) for p in open_ports[:15]) if open_ports else "Filtered / Stealth (No Open TCP)"
     cves_display = f"{len(vulns)} CVEs ({clean_val(', '.join(vulns[:4]), 'None')}...)" if len(vulns) > 4 else (clean_val(", ".join(vulns), "0 Known CVEs"))
 
@@ -534,17 +643,17 @@ async def build_normal_report(ip: str) -> str:
         "📡 NETWORK & BGP / ASN\n"
         f"• ASN: {asn_display}\n"
         f"• Organization: {asn_org}\n"
-        f"• Route Block: `{base['route_block']}`\n"
-        f"• Prefix / Mask: `{base['mask_str']}`\n"
-        f"• Block Capacity: {base['block_size_str']}\n"
+        f"• Route Block: `{route_block}`\n"
+        f"• Prefix / Mask: `{mask_str}`\n"
+        f"• Block Capacity: {block_size_str}\n"
         f"• Reverse DNS: `{clean_val(ptr, 'ptr.local')}`\n"
         f"• Domain: {base['domain']}\n"
-        f"• Type / RIR: {net_type} | {base['rir']}\n\n"
+        f"• Type / RIR: {net_type} | {rdap_info['rir']}\n\n"
         "⚙️ SYSTEM & TECHNICAL\n"
         f"• IP Version: {ip_ver} ({ip_class})\n"
         f"• Time Zone: {tz_display}\n"
         f"• Currency: {base['currency']}\n"
-        f"• Calling Code: {calling_display}\n"
+        f"• Calling Code: {base['calling_code']}\n"
         f"• Anycast: {'Yes' if is_anycast else 'No'}\n"
         f"• Satellite: {'Yes' if is_satellite else 'No'}\n"
         f"• Mobile Carrier: {flag_icon(is_mobile)}\n"
@@ -562,11 +671,13 @@ async def build_normal_report(ip: str) -> str:
         f"• Open Ports: `{ports_display}`\n"
         f"• Known CVEs: `{cves_display}`\n"
         f"• Abuse Score: `{abuse_score}%` ({total_reports} reports)\n\n"
-        "🚨 ABUSE CONTACT\n"
+        "🚨 ABUSE & RDAP CONTACT\n"
         f"• Name: {abuse_name}\n"
         f"• Email: {abuse_email}\n"
         f"• Phone: {abuse_phone}\n"
         f"• Address: {abuse_address}\n"
+        f"• Network: `{abuse_net}`\n"
+        f"• RDAP Handle: `{rdap_info['handle']}`\n"
         "━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -618,21 +729,30 @@ async def build_darkweb_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai Dark Web / Threat feeds applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=2.6) as client:
-        otx, gn, urlhaus, shodan, ipwho, ipapi, ipapi_com, ipinfo, ptr, probed_ports = await asyncio.gather(
-            guard_call(fetch_alienvault_otx(client, ip), {}, 2.4),
-            guard_call(fetch_greynoise(client, ip), {}, 2.4),
-            guard_call(fetch_urlhaus_malware(client, ip), {}, 2.4),
-            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.4),
-            guard_call(fetch_ipwho(client, ip), {}, 2.4),
-            guard_call(fetch_ipapi_is(client, ip), {}, 2.4),
-            guard_call(fetch_ip_api_com(client, ip), {}, 2.4),
-            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.4),
+    async with httpx.AsyncClient(timeout=2.2) as client:
+        otx, gn, urlhaus, shodan, ipwho, ipapi, ipapi_com, ipinfo, rdap, ptr, probed_ports = await asyncio.gather(
+            guard_call(fetch_alienvault_otx(client, ip), {}, 2.0),
+            guard_call(fetch_greynoise(client, ip), {}, 2.0),
+            guard_call(fetch_urlhaus_malware(client, ip), {}, 2.0),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.0),
+            guard_call(fetch_ipwho(client, ip), {}, 2.0),
+            guard_call(fetch_ipapi_is(client, ip), {}, 2.0),
+            guard_call(fetch_ip_api_com(client, ip), {}, 2.0),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.0),
+            guard_call(fetch_rdap(client, ip), {}, 1.8),
             reverse_dns(ip),
             quick_port_probe(ip),
         )
 
     base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, ptr)
+    rdap_info = parse_rdap_deep(
+        rdap,
+        default_rir=base["rir"],
+        default_domain=base["domain"],
+        default_phone=base["calling_code"],
+        default_addr=f"{base['city']}, {base['region']}, {base['country']}",
+        default_org=base["asn_org"],
+    )
     is_tor = bool((ipapi or {}).get("is_tor"))
 
     pulses = (otx.get("pulse_info") or {}).get("pulses") or []
@@ -698,6 +818,10 @@ async def build_darkweb_report(ip: str) -> str:
         f"• Open Ports: `{ports}`\n"
         f"• Known CVEs: `{clean_val(vulns, '0 Known CVEs')}`\n"
         f"• Threat Tags: `{clean_val(tags, 'None')}`\n\n"
+        "🚨 ABUSE & RDAP CONTACT\n"
+        f"• Abuse Email: {rdap_info['abuse_email']}\n"
+        f"• Abuse Phone: {rdap_info['abuse_phone']}\n"
+        f"• RDAP Handle: `{rdap_info['handle']}`\n\n"
         "📌 THREAT PULSES\n"
         f"{pulse_text}\n"
         "━━━━━━━━━━━━━━━━━━━"
@@ -753,20 +877,29 @@ async def build_deepweb_report(ip: str) -> str:
             "Ei IP public internet-e routed noy, tai Deep Web / Archive lookups applicable noy."
         )
 
-    async with httpx.AsyncClient(timeout=2.6) as client:
-        ptr, reverse_hosts, threatfox_hits, shodan, ipwho, ipapi, ipapi_com, ipinfo, probed_ports = await asyncio.gather(
+    async with httpx.AsyncClient(timeout=2.2) as client:
+        ptr, reverse_hosts, threatfox_hits, shodan, ipwho, ipapi, ipapi_com, ipinfo, rdap, probed_ports = await asyncio.gather(
             reverse_dns(ip),
-            guard_call(fetch_hackertarget_reverse_ip(client, ip), [], 2.4),
-            guard_call(fetch_threatfox_iocs(client, ip), [], 2.4),
-            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.4),
-            guard_call(fetch_ipwho(client, ip), {}, 2.4),
-            guard_call(fetch_ipapi_is(client, ip), {}, 2.4),
-            guard_call(fetch_ip_api_com(client, ip), {}, 2.4),
-            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.4),
+            guard_call(fetch_hackertarget_reverse_ip(client, ip), [], 2.0),
+            guard_call(fetch_threatfox_iocs(client, ip), [], 2.0),
+            guard_call(fetch_shodan_internetdb(client, ip), {}, 2.0),
+            guard_call(fetch_ipwho(client, ip), {}, 2.0),
+            guard_call(fetch_ipapi_is(client, ip), {}, 2.0),
+            guard_call(fetch_ip_api_com(client, ip), {}, 2.0),
+            guard_call(fetch_ipinfo_lite(client, ip), {}, 2.0),
+            guard_call(fetch_rdap(client, ip), {}, 1.8),
             quick_port_probe(ip),
         )
 
     base = extract_geo_and_net(ip, ipwho, ipapi, ipapi_com, ipinfo, ptr)
+    rdap_info = parse_rdap_deep(
+        rdap,
+        default_rir=base["rir"],
+        default_domain=base["domain"],
+        default_phone=base["calling_code"],
+        default_addr=f"{base['city']}, {base['region']}, {base['country']}",
+        default_org=base["asn_org"],
+    )
 
     all_hosts = list(dict.fromkeys(
         ([clean_val(ptr, "")] if "unassigned" not in ptr and "dynamic" not in ptr else [])
@@ -817,7 +950,11 @@ async def build_deepweb_report(ip: str) -> str:
         f"{ioc_text}\n"
         f"• Open Ports: `{ports}`\n"
         f"• Detected CPEs: `{clean_val(cpes, 'None')}`\n"
-        f"• Known CVEs: `{clean_val(vulns, '0 Known CVEs')}`\n"
+        f"• Known CVEs: `{clean_val(vulns, '0 Known CVEs')}`\n\n"
+        "🚨 ABUSE & RDAP CONTACT\n"
+        f"• Abuse Email: {rdap_info['abuse_email']}\n"
+        f"• Abuse Phone: {rdap_info['abuse_phone']}\n"
+        f"• RDAP Handle: `{rdap_info['handle']}`\n"
         "━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -826,11 +963,11 @@ async def build_deepweb_report(ip: str) -> str:
 
 async def run_search_mode(msg: Any, ip: str, mode: str) -> None:
     if mode == "normal":
-        report = await guard_call(build_normal_report(ip), f"IP REPORT HIDDEN MASK 🌐\n🎯 IP: `{ip}`\n⚠️ Status: 🟢 Active Network", timeout=8.0)
+        report = await guard_call(build_normal_report(ip), f"IP REPORT HIDDEN MASK 🌐\n🎯 IP: `{ip}`\n⚠️ Status: 🟢 Active Network", timeout=7.5)
     elif mode == "darkweb":
-        report = await guard_call(build_darkweb_report(ip), f"DARK WEB INTEL HIDDEN MASK 🌑\n🎯 IP: `{ip}`\n⚠️ Threat Level: 🟢 Clean / Low Risk (0%)", timeout=8.0)
+        report = await guard_call(build_darkweb_report(ip), f"DARK WEB INTEL HIDDEN MASK 🌑\n🎯 IP: `{ip}`\n⚠️ Threat Level: 🟢 Clean / Low Risk (0%)", timeout=7.5)
     else:
-        report = await guard_call(build_deepweb_report(ip), f"DEEP WEB INTEL HIDDEN MASK 🕳️\n🎯 IP: `{ip}`\n🔎 Deep Exposure: 🟢 Low / Indexed (0%)", timeout=8.0)
+        report = await guard_call(build_deepweb_report(ip), f"DEEP WEB INTEL HIDDEN MASK 🕳️\n🎯 IP: `{ip}`\n🔎 Deep Exposure: 🟢 Low / Indexed (0%)", timeout=7.5)
 
     await safe_reply_text(msg, report)
 
